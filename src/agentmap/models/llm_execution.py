@@ -110,6 +110,11 @@ class LLMStreamChunk:
     finish_reason: Optional[str] = None
     resolved_provider: Optional[str] = None
     resolved_model: Optional[str] = None
+    # Provider message id when the stream reports one; None where unavailable.
+    provider_request_id: Optional[str] = None
+    # False when the provider stream ended without its end-of-message marker.
+    # None where the seam cannot tell. Governed streams settle False as cut short.
+    stream_complete: Optional[bool] = None
 
 
 @dataclass

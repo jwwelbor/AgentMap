@@ -88,6 +88,7 @@ from agentmap.services.llm.governed_accounting import (
     governed_rates,
     invoke_accounted_attempt,
 )
+from agentmap.services.llm.governed_stream import GovernedStreamAttempt, open_attempts
 from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
     invoke_provider_async,
@@ -2292,11 +2293,29 @@ class LLMService:
             # first_chunk_delivered is per-attempt — reset at the top of each retry
             first_chunk_delivered = False
             configured_lifecycle = getattr(self, "_attempt_lifecycle", None)
+            governed_lifecycle = _attempt_lifecycle.get()
             attempt_logger: Optional[LLMAttemptFileLogger] = (
                 configured_lifecycle
                 if isinstance(configured_lifecycle, LLMAttemptFileLogger)
+                and governed_lifecycle is None
                 else None
             )
+            governed_attempt: Optional[GovernedStreamAttempt] = None
+            if governed_lifecycle is not None:
+                # Admission sits outside the retry try: a refusal ends the
+                # call, and nothing has been sent.
+                governed_attempt = await GovernedStreamAttempt.admit(
+                    governed_lifecycle,
+                    self._cost_calculator,
+                    provider,
+                    model,
+                    "primary",
+                    attempt,
+                    params.get("max_tokens"),
+                )
+                tracker = open_attempts.get()
+                if tracker is not None:
+                    tracker.add(governed_attempt)
             attempt_id = None
             if attempt_logger is not None:
                 attempt_id = await attempt_logger.before_attempt(
@@ -2326,6 +2345,8 @@ class LLMService:
                     client=streaming_client,
                     credentials=credentials,
                 ).__aiter__()
+                if governed_attempt is not None:
+                    governed_attempt.own_source(stream_iter)
                 while True:
                     # Each `__anext__()` gets its own fresh timeout window --
                     # NOT wrapped around `yield`, so time the caller spends
@@ -2343,6 +2364,17 @@ class LLMService:
                             "(idle timeout)"
                         ) from e
 
+                    if (
+                        governed_attempt is not None
+                        and chunk.is_final
+                        and chunk.stream_complete is False
+                    ):
+                        # The terminal chunk has not reached the caller, so a
+                        # cut-short stream can still retry if no text did.
+                        governed_attempt.observe(chunk)
+                        raise LLMProviderError(
+                            "provider stream ended before its end-of-message marker"
+                        )
                     # Cut point: once the first chunk is yielded, errors are terminal
                     first_chunk_delivered = True
                     if chunk.text_delta:
@@ -2351,8 +2383,15 @@ class LLMService:
                         stream_usage = chunk.usage
                         final_chunk_delivered = True
                         response_datetime = datetime.now(timezone.utc)
+                    if governed_attempt is not None:
+                        governed_attempt.observe(chunk)
+                        if chunk.is_final:
+                            # Settled before the caller can see the end.
+                            await self._settle_governed_stream_success(governed_attempt)
                     yield chunk
 
+                if governed_attempt is not None:
+                    await self._settle_governed_stream_success(governed_attempt)
                 # Clean completion
                 if attempt_id is not None and attempt_logger is not None:
                     cost = self._calculate_attempt_log_cost(
@@ -2377,6 +2416,12 @@ class LLMService:
                 return
 
             except BaseException as e:
+                if isinstance(e, AttemptLifecycleRefusal):
+                    raise
+                if governed_attempt is not None:
+                    settled_failure = await governed_attempt.settle(e)
+                    if isinstance(settled_failure, Exception):
+                        e = settled_failure
                 if attempt_id is not None and attempt_logger is not None:
                     if final_chunk_delivered:
                         cost = self._calculate_attempt_log_cost(
@@ -2420,6 +2465,8 @@ class LLMService:
                     # must not trigger fallback eligibility tracking).
                     self._circuit_breaker.record_failure(provider, model)
                     self._record_error_metric(e, provider, model)
+                    if governed_attempt is not None:
+                        raise e
                     raise
 
                 # Pre-first-chunk error: classify and decide retry vs immediate fail
@@ -2452,6 +2499,13 @@ class LLMService:
         self._record_error_metric(last_error, provider, model)
         self._record_circuit_breaker_metric_on_open(provider, model)
         raise last_error  # type: ignore[misc]
+
+    @staticmethod
+    async def _settle_governed_stream_success(attempt: GovernedStreamAttempt) -> None:
+        """Settle a finished stream; a finalizer failure is the attempt's failure."""
+        failure = await attempt.settle(None)
+        if failure is not None:
+            raise failure
 
     async def _invoke_provider_async(
         self, client: Any, langchain_messages: List[Any]
@@ -4234,34 +4288,91 @@ class LLMService:
         temperature: Optional[float] = None,
         routing_context: Optional[Dict[str, Any]] = None,
         cache_system_prompt: bool = False,
+        *,
+        attempt_lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
         **kwargs: Any,
     ) -> AsyncIterator[LLMStreamChunk]:
         """Stream text and a terminal result with invocation-scoped logging.
 
-        Unwrap budget refusals here so internal marker types do not escape to
-        stream callers.
+        With ``attempt_lifecycle``, every physical attempt is admitted before
+        its request is sent and settled exactly once, however the stream ends
+        (see ``GovernedStreamAttempt``). Unwrap budget and lifecycle refusals
+        here so internal marker types do not escape to stream callers.
         """
-        configured_lifecycle = getattr(self, "_attempt_lifecycle", None)
-        configured_logger = (
-            configured_lifecycle
-            if isinstance(configured_lifecycle, LLMAttemptFileLogger)
-            else None
+        args = (
+            messages,
+            provider,
+            model,
+            temperature,
+            routing_context,
+            cache_system_prompt,
+            kwargs,
         )
-        logger_token = _file_attempt_logger.set(configured_logger)
+        configured = getattr(self, "_attempt_lifecycle", None)
+        logger = configured if isinstance(configured, LLMAttemptFileLogger) else None
+        host = None if logger is not None else configured
+        lifecycle = compose_attempt_lifecycles(attempt_lifecycle, host)
+        if attempt_lifecycle is not None and logger is not None:
+            lifecycle = compose_attempt_lifecycles(lifecycle, logger)
+        if lifecycle is not None:
+            governed = self._governed_stream(lifecycle, args)
+            try:
+                async for chunk in governed:
+                    yield chunk
+            finally:
+                await governed.aclose()
+            return
+        logger_token = _file_attempt_logger.set(logger)
         try:
-            async for chunk in isolated_llm_stream(
-                lambda: create_llm_stream_async(
-                    (messages, provider, model, temperature, routing_context),
-                    cache_system_prompt,
-                    kwargs,
-                    self._call_llm_stream_async_with_telemetry,
-                    self._call_llm_stream_async_core,
-                    self._telemetry_service is not None,
-                )
-            ):
+            async for chunk in self._isolated_stream(args):
                 yield chunk
         finally:
             _file_attempt_logger.reset(logger_token)
+
+    async def _governed_stream(
+        self,
+        lifecycle: Optional[LLMAttemptLifecycleProtocol],
+        args: Tuple[Any, ...],
+    ) -> AsyncGenerator[LLMStreamChunk, None]:
+        """Hold the invocation lease and settle before it is released."""
+        lease = self._client_factory.begin_governed_invocation()
+        governed = self._isolated_stream(args, lifecycle, lease)
+        try:
+            async for chunk in governed:
+                yield chunk
+        finally:
+            try:
+                await governed.aclose()
+            finally:
+                lease.release()
+
+    def _isolated_stream(
+        self,
+        args: Tuple[Any, ...],
+        lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
+        lease: Any = None,
+    ) -> Any:
+        (
+            messages,
+            provider,
+            model,
+            temperature,
+            routing_context,
+            cache_system_prompt,
+            kwargs,
+        ) = args
+        return isolated_llm_stream(
+            lambda: create_llm_stream_async(
+                (messages, provider, model, temperature, routing_context),
+                cache_system_prompt,
+                kwargs,
+                self._call_llm_stream_async_with_telemetry,
+                self._call_llm_stream_async_core,
+                self._telemetry_service is not None,
+            ),
+            lifecycle,
+            lease,
+        )
 
     async def _close_async_stream_preserving_primary(
         self, stream: Any, primary_error: Optional[BaseException]
@@ -4579,7 +4690,10 @@ class LLMService:
         params: Dict[str, Any] = {k: v for k, v in config.items() if k != "api_key"}
 
         # Obtain the F02 streaming-aware client (AC-12).
-        if isinstance(getattr(self, "_attempt_lifecycle", None), LLMAttemptFileLogger):
+        governed = _attempt_lifecycle.get() is not None
+        if governed or isinstance(
+            getattr(self, "_attempt_lifecycle", None), LLMAttemptFileLogger
+        ):
             streaming_client = self._client_factory.get_or_create_client(
                 provider, config, streaming=True, single_dispatch=True
             )
@@ -4618,6 +4732,9 @@ class LLMService:
                 first_chunk_delivered = True
                 yield chunk
 
+        except AttemptLifecycleRefusal:
+            # Host policy, not a provider failure: no fallback, no second attempt.
+            raise
         except Exception as e:
             if first_chunk_delivered:
                 # Post-first-chunk error: terminal, no retry, no fallback (REQ-F-004).
@@ -4651,7 +4768,11 @@ class LLMService:
                         original_messages,
                         e,
                         self._provider_utils.get_provider_config,
-                        self._get_stream_fallback_client,
+                        (
+                            self._get_async_client
+                            if governed
+                            else self._get_stream_fallback_client
+                        ),
                         self._message_utils.convert_messages_to_langchain,
                         eligible_providers=eligible_providers,
                         **kwargs,

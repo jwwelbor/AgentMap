@@ -19,6 +19,7 @@ Credentials are NOT retained as module-level state and are never logged
 (REQ-NF-011, Constraint C9).
 """
 
+from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional
 
 from agentmap.exceptions import LLMDependencyError, LLMServiceError
@@ -58,6 +59,82 @@ def _reject_unsupported_cache_control(seam_name: str, provider_name: str) -> Non
         "seam which carries 'cache_control' in streaming.  "
         "(spec.md REQ-F-013, Constraint C4)"
     )
+
+
+class _AnthropicEvents:
+    """Raw server-sent events of one request, plus the provider's request id."""
+
+    def __init__(self, events: Any, request_id: Optional[str]) -> None:
+        self.events = events
+        self.request_id = request_id
+
+
+def _response_request_id(stream: Any) -> Optional[str]:
+    headers = getattr(getattr(stream, "response", None), "headers", None)
+    value = headers.get("request-id") if headers is not None else None
+    return value if isinstance(value, str) and value else None
+
+
+def _langchain_anthropic_request(client: Any, messages: List[LLMMessage]) -> Any:
+    """Return ``(sdk_client, payload)`` for a LangChain ``ChatAnthropic`` client.
+
+    The body comes from the wrapper's own request builder, so a streamed call
+    sends what ``ainvoke`` sends (system text lifted out of ``messages``,
+    unset options dropped, cache marks kept). The wrapper builds that body
+    and its async SDK client only through underscore members, so every such
+    use is here; a wrapper that lacks them is reported, not guessed at.
+    """
+    from agentmap.services.llm_message_service import LLMMessageService
+
+    build = getattr(client, "_get_request_payload", None)
+    sdk_client = getattr(client, "_async_client", None)
+    if not callable(build) or not hasattr(
+        getattr(sdk_client, "messages", None), "create"
+    ):
+        raise LLMDependencyError(
+            "This version of langchain-anthropic does not expose the request "
+            "builder and async client that governed streaming needs "
+            "(_get_request_payload, _async_client)."
+        )
+    langchain_messages = LLMMessageService.convert_messages_to_langchain(messages)
+    return sdk_client, build(langchain_messages, stream=True)
+
+
+@asynccontextmanager
+async def _anthropic_events(
+    client: Optional[Any],
+    credentials: Optional[Dict[str, Any]],
+    messages: List[LLMMessage],
+    params: Dict[str, Any],
+) -> AsyncIterator[_AnthropicEvents]:
+    """Open one Anthropic streaming request on whichever client was supplied."""
+    import anthropic  # noqa: PLC0415
+
+    model = params.get("model", "")
+    call_params = {k: v for k, v in params.items() if k != "model"}
+    if client is None:
+        api_key = (credentials or {}).get("api_key")
+        client = (
+            anthropic.AsyncAnthropic(api_key=api_key)
+            if api_key is not None
+            else anthropic.AsyncAnthropic()
+        )
+    if hasattr(client, "messages"):
+        async with client.messages.stream(
+            model=model,
+            messages=messages,  # type: ignore[arg-type]
+            **call_params,
+        ) as stream:
+            yield _AnthropicEvents(stream, _response_request_id(stream))
+        return
+
+    sdk_client, payload = _langchain_anthropic_request(client, messages)
+    target = sdk_client.beta if "betas" in payload else sdk_client
+    stream = await target.messages.create(**payload)
+    try:
+        yield _AnthropicEvents(stream, _response_request_id(stream))
+    finally:
+        await stream.close()
 
 
 # ---------------------------------------------------------------------------
@@ -131,25 +208,12 @@ class AnthropicStreamSeam:
             single terminal chunk (``is_final=True``) with accumulated usage and
             metadata.
         """
-        import anthropic  # noqa: PLC0415
-
         # TD-021 (defense-in-depth, Constraint C4): Anthropic natively supports
         # ``cache_control`` in streaming (AC-14), so this seam intentionally
         # carries the block through to the SDK unchanged rather than rejecting
         # it.  No gate call here is correct behaviour, not an oversight — see
         # OpenAIStreamSeam.stream() for the sibling seam that DOES reject.
-        # Build or reuse the client — credentials consumed here, never logged.
-        if client is None:
-            api_key = (credentials or {}).get("api_key")
-            if api_key is not None:
-                sdk_client = anthropic.AsyncAnthropic(api_key=api_key)
-            else:
-                sdk_client = anthropic.AsyncAnthropic()
-        else:
-            sdk_client = client
-
         model: str = params.get("model", "")
-        call_params = {k: v for k, v in params.items() if k != "model"}
 
         # Accumulate token counts across message_start and message_delta events.
         input_tokens: Optional[int] = None
@@ -157,18 +221,21 @@ class AnthropicStreamSeam:
         cache_creation_tokens: Optional[int] = None
         cache_read_tokens: Optional[int] = None
         stop_reason: Optional[str] = None
+        message_id: Optional[str] = None
+        header_request_id: Optional[str] = None
+        message_stopped = False
 
         chunk_index: int = 0
 
-        async with sdk_client.messages.stream(
-            model=model,
-            messages=messages,  # type: ignore[arg-type]
-            **call_params,
-        ) as stream:
+        async with _anthropic_events(client, credentials, messages, params) as source:
+            stream = source.events
+            header_request_id = source.request_id
             async for event in stream:
                 event_type = getattr(event, "type", None)
 
                 if event_type == "message_start":
+                    raw_id = getattr(getattr(event, "message", None), "id", None)
+                    message_id = raw_id if isinstance(raw_id, str) and raw_id else None
                     # Capture input usage from message.usage (spec.md §7.2).
                     msg_usage = getattr(getattr(event, "message", None), "usage", None)
                     if msg_usage is not None:
@@ -207,7 +274,10 @@ class AnthropicStreamSeam:
                     if delta_obj is not None:
                         stop_reason = getattr(delta_obj, "stop_reason", None)
 
-                # message_stop, content_block_start, content_block_stop, ping,
+                elif event_type == "message_stop":
+                    message_stopped = True
+
+                # content_block_start, content_block_stop, ping,
                 # and any other event types are intentionally ignored here.
                 # The terminal chunk is emitted after the iterator is exhausted
                 # (terminal-after-exhaust pattern) so that an empty or truncated
@@ -231,6 +301,8 @@ class AnthropicStreamSeam:
             finish_reason=stop_reason,
             resolved_provider=self.provider_name,
             resolved_model=model,
+            provider_request_id=header_request_id or message_id,
+            stream_complete=message_stopped,
         )
 
 
@@ -359,9 +431,14 @@ class OpenAIStreamSeam:
             # (matches how usage is typically finalized on the stream).
             raw_usage = getattr(oai_chunk, "usage", None)
             if raw_usage is not None:
+                details = getattr(raw_usage, "prompt_tokens_details", None)
+                cached = getattr(details, "cached_tokens", None)
                 usage = LLMUsage(
                     input_tokens=getattr(raw_usage, "prompt_tokens", None),
                     output_tokens=getattr(raw_usage, "completion_tokens", None),
+                    cache_read_input_tokens=(
+                        cached if type(cached) is int and cached > 0 else None
+                    ),
                 )
 
             # Final usage chunk: choices == [] (spec.md §7.2). No chunk is
