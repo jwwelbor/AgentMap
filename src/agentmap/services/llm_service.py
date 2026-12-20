@@ -8,6 +8,7 @@ and resilience (retry with backoff + circuit breaker).
 
 import asyncio
 import base64
+import copy
 import math
 import mimetypes
 import random
@@ -93,6 +94,7 @@ from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
     invoke_provider_async,
 )
+from agentmap.services.llm.provider_options import build_native_stream_params
 from agentmap.services.llm.response_observer import observe_successful_receipt
 from agentmap.services.llm.stream_lifecycle import (
     close_async_stream_preserving_primary,
@@ -913,6 +915,12 @@ class LLMService:
         )
         self._record_routing_attributes(decision)
         self._apply_routed_max_tokens(routing_context, decision.max_tokens, kwargs)
+        decision_options = getattr(decision, "options", None)
+        if isinstance(decision_options, Mapping) and decision_options:
+            kwargs["options"] = copy.deepcopy(dict(decision_options))
+        decision_fallbacks = getattr(decision, "fallback_candidates", None)
+        if isinstance(decision_fallbacks, list) and decision_fallbacks:
+            kwargs["fallback_candidates"] = copy.deepcopy(decision_fallbacks)
         return decision.provider, decision.model, eligible_providers
 
     def _recover_routed_call(
@@ -1014,6 +1022,8 @@ class LLMService:
         config: Dict[str, Any] = {}
         original_messages = messages
         single_dispatch = isinstance(self._attempt_lifecycle, LLMAttemptFileLogger)
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
         try:
             # Extract cache_system_prompt before forwarding kwargs to the provider.
             # This must happen before validation so the flag triggers the support check.
@@ -1032,9 +1042,9 @@ class LLMService:
             # Get provider configuration
             config = self._provider_utils.get_provider_config(provider)
 
-            # Override model, temperature, and max_tokens if provided
+            # Override model, temperature, max_tokens, and options if provided
             max_tokens = kwargs.pop("max_tokens", None)
-            if model or temperature is not None or max_tokens is not None:
+            if model or temperature is not None or max_tokens is not None or options:
                 config = config.copy()
                 if model:
                     config["model"] = model
@@ -1045,6 +1055,8 @@ class LLMService:
                     config.pop("max_tokens", None)
                 elif max_tokens is not None:
                     config["max_tokens"] = max_tokens
+                if options:
+                    config["options"] = copy.deepcopy(options)
 
             # Get or create LangChain client
             client = self._client_factory.get_or_create_client(
@@ -1081,6 +1093,9 @@ class LLMService:
             if self.features_registry and self.routing_config:
                 try:
                     current_model = model or config.get("model", "unknown")
+                    fallback_kwargs = dict(kwargs)
+                    if fallback_candidates:
+                        fallback_kwargs["fallback_candidates"] = fallback_candidates
                     return self._fallback_handler.try_with_fallback(
                         provider,
                         current_model,
@@ -1096,7 +1111,7 @@ class LLMService:
                         ),
                         self._message_utils.convert_messages_to_langchain,
                         eligible_providers=eligible_providers,
-                        **kwargs,
+                        **fallback_kwargs,
                     )
                 except LLMServiceError:
                     # Fallback exhausted, raise original typed error
@@ -1131,15 +1146,16 @@ class LLMService:
         model: Optional[str],
         temperature: Optional[float],
         max_tokens: Optional[int],
+        options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Resolve the provider config, applying model/temperature/max_tokens.
+        """Resolve the provider config, applying model/temperature/max_tokens/options.
 
         Extracted from ``_call_llm_async_direct`` (NFR-F-006). Mirrors the
         equivalent override-merge step of the sync path (``_call_llm_direct``)
         for NFR-F-002 parity.
         """
         config = self._provider_utils.get_provider_config(provider)
-        if model or temperature is not None or max_tokens is not None:
+        if model or temperature is not None or max_tokens is not None or options:
             config = config.copy()
             if model:
                 config["model"] = model
@@ -1149,6 +1165,8 @@ class LLMService:
                 config.pop("max_tokens", None)
             elif max_tokens is not None:
                 config["max_tokens"] = max_tokens
+            if options:
+                config["options"] = copy.deepcopy(options)
         return config
 
     def _bind_tools_if_present(
@@ -1315,6 +1333,8 @@ class LLMService:
         # REQ-F-006: declared before try so except can safely check it even
         # if an exception precedes kwargs.pop("tools").
         tools: Optional[List[Dict[str, Any]]] = None
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
         try:
             cache_system_prompt: bool = kwargs.pop("cache_system_prompt", False)
             tools = kwargs.pop("tools", None)
@@ -1327,7 +1347,9 @@ class LLMService:
                 cache_system_prompt=cache_system_prompt,
             )
             max_tokens = kwargs.pop("max_tokens", None)
-            config = self._resolve_config(provider, model, temperature, max_tokens)
+            config = self._resolve_config(
+                provider, model, temperature, max_tokens, options=options
+            )
             current_model = config.get("model", "unknown")
             client = await self._get_async_client(provider, config)
             return await self._bind_and_invoke_direct(
@@ -1346,6 +1368,9 @@ class LLMService:
             # propagate unconditionally; call_llm_async unwraps at the top.
             raise
         except Exception as e:
+            fallback_kwargs = dict(kwargs)
+            if fallback_candidates:
+                fallback_kwargs["fallback_candidates"] = fallback_candidates
             return await self._handle_direct_call_exception(
                 e,
                 provider,
@@ -1353,7 +1378,7 @@ class LLMService:
                 tools,
                 original_messages,
                 eligible_providers=eligible_providers,
-                **kwargs,
+                **fallback_kwargs,
             )
 
     def _invoke_with_resilience(
@@ -4651,9 +4676,12 @@ class LLMService:
         """
         original_messages = messages
 
-        # Pop cache_system_prompt BEFORE forwarding kwargs to the provider/validator.
+        # Pop cache_system_prompt, options, and fallback_candidates BEFORE
+        # forwarding kwargs to the provider/validator.
         # Mirrors _call_llm_async_direct :1073.
         cache_system_prompt: bool = kwargs.pop("cache_system_prompt", False)
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
 
         # Normalize provider then apply the unsupported-mode gate (T-E06-F03-003).
         # Gate fires AFTER normalize_provider and BEFORE get_or_create_client /
@@ -4671,7 +4699,7 @@ class LLMService:
         config = self._provider_utils.get_provider_config(provider)
 
         max_tokens = kwargs.pop("max_tokens", None)
-        if model or temperature is not None or max_tokens is not None:
+        if model or temperature is not None or max_tokens is not None or options:
             config = config.copy()
             if model:
                 config["model"] = model
@@ -4681,13 +4709,19 @@ class LLMService:
                 config.pop("max_tokens", None)
             elif max_tokens is not None:
                 config["max_tokens"] = max_tokens
+            if options:
+                config["options"] = copy.deepcopy(options)
 
         current_model = config.get("model", "unknown")
 
-        # Build the params dict: everything from config except api_key
-        # (credentials are forwarded separately so the seam can build its own SDK
-        # client when needed — REQ-NF-004, AC-13).
-        params: Dict[str, Any] = {k: v for k, v in config.items() if k != "api_key"}
+        # Build the params dict: everything from config except api_key and
+        # internal options (translated for native seams below; credentials are
+        # forwarded separately — REQ-NF-004, AC-13).
+        params: Dict[str, Any] = {
+            k: v for k, v in config.items() if k not in ("api_key", "options")
+        }
+        if options:
+            params.update(build_native_stream_params(provider, options))
 
         # Obtain the F02 streaming-aware client (AC-12).
         governed = _attempt_lifecycle.get() is not None
@@ -4762,6 +4796,9 @@ class LLMService:
                     else _file_attempt_logger.get()
                 )
                 try:
+                    fallback_kwargs = dict(kwargs)
+                    if fallback_candidates:
+                        fallback_kwargs["fallback_candidates"] = fallback_candidates
                     resp = await self._fallback_handler.try_with_fallback_async(
                         provider,
                         current_model,
@@ -4775,7 +4812,7 @@ class LLMService:
                         ),
                         self._message_utils.convert_messages_to_langchain,
                         eligible_providers=eligible_providers,
-                        **kwargs,
+                        **fallback_kwargs,
                     )
                 finally:
                     _file_attempt_logger.reset(logger_token)

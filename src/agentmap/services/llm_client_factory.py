@@ -6,6 +6,7 @@ with proper dependency management and client caching.
 """
 
 import importlib
+from collections.abc import Mapping
 from threading import RLock
 from typing import Any, Callable, Dict
 
@@ -17,6 +18,7 @@ from agentmap.services.llm.observed_clients import (
     governed_openai_kwargs,
     observed_anthropic_client,
 )
+from agentmap.services.llm.provider_options import build_provider_option_kwargs
 from agentmap.services.logging_service import LoggingService
 
 
@@ -112,6 +114,7 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         model = config.get("model")
         temperature = config.get("temperature", 0.7)
         max_tokens = config.get("max_tokens")
+        options = config.get("options")
 
         try:
             builder = self._client_builder(provider)
@@ -120,13 +123,10 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
                 builder_kwargs.update(governed=True, owner=owner)
             elif single_dispatch:
                 builder_kwargs["single_dispatch"] = True
+            if options:
+                builder_kwargs["options"] = options
             return builder(
-                api_key,
-                model,
-                temperature,
-                max_tokens,
-                streaming,
-                **builder_kwargs,
+                api_key, model, temperature, max_tokens, streaming, **builder_kwargs
             )
 
         except ImportError as e:
@@ -147,6 +147,29 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         except KeyError as error:
             raise LLMConfigurationError(f"Unsupported provider: {provider}") from error
 
+    def _load_openai_client_class(self, governed: bool) -> Any:
+        try:
+            from langchain_openai import ChatOpenAI
+
+            return ChatOpenAI
+        except ImportError:
+            if governed:
+                raise LLMDependencyError(
+                    "Governed calls require the verified langchain-openai wrapper"
+                )
+            try:
+                client_class = getattr(
+                    importlib.import_module("langchain.chat_models"), "ChatOpenAI"
+                )
+                self._logger.warning(
+                    "Using deprecated LangChain import. Consider upgrading to langchain-openai."
+                )
+                return client_class
+            except (ImportError, AttributeError):
+                raise LLMDependencyError(
+                    "OpenAI dependencies not found. Install with: pip install langchain-openai"
+                )
+
     def _create_openai_client(
         self,
         api_key: str,
@@ -158,31 +181,10 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         governed: bool = False,
         single_dispatch: bool = False,
         owner: ObservedResources | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> Any:
         """Build OpenAI client with optional single-dispatch controls."""
-        client_class: Any
-        try:
-            from langchain_openai import ChatOpenAI
-
-            client_class = ChatOpenAI
-        except ImportError:
-            if governed:
-                raise LLMDependencyError(
-                    "Governed calls require the verified langchain-openai wrapper"
-                )
-            try:
-                client_class = getattr(
-                    importlib.import_module("langchain.chat_models"), "ChatOpenAI"
-                )
-
-                self._logger.warning(
-                    "Using deprecated LangChain import. Consider upgrading to langchain-openai."
-                )
-            except (ImportError, AttributeError):
-                raise LLMDependencyError(
-                    "OpenAI dependencies not found. Install with: pip install langchain-openai"
-                )
-
+        client_class = self._load_openai_client_class(governed)
         kwargs: Dict[str, Any] = {
             "model_name": model,
             "temperature": temperature,
@@ -196,6 +198,8 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
             kwargs["max_tokens"] = max_tokens
         if streaming:
             kwargs["stream_options"] = {"include_usage": True}
+        if options:
+            kwargs.update(build_provider_option_kwargs("openai", options))
         return client_class(**kwargs)
 
     def _load_anthropic_client_class(self) -> Any:
@@ -239,6 +243,7 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         governed: bool = False,
         single_dispatch: bool = False,
         owner: ObservedResources | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> Any:
         """Build Anthropic client, with streaming usage or governed observation."""
         kwargs: Dict[str, Any] = {
@@ -252,11 +257,37 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
             kwargs["stream_usage"] = True
         if single_dispatch:
             kwargs["max_retries"] = 0
+        if options:
+            kwargs.update(build_provider_option_kwargs("anthropic", options))
         if governed:
             return observed_anthropic_client(kwargs, owner)
 
         client_class = self._load_anthropic_client_class()
         return client_class(**kwargs)
+
+    def _load_google_client_class(self, governed: bool) -> Any:
+        try:
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            return ChatGoogleGenerativeAI
+        except ImportError:
+            if governed:
+                raise LLMDependencyError(
+                    "Governed calls require the verified langchain-google-genai wrapper"
+                )
+            try:
+                client_class = getattr(
+                    importlib.import_module("langchain_community.chat_models"),
+                    "ChatGoogleGenerativeAI",
+                )
+                self._logger.warning(
+                    "Using community LangChain import. Consider upgrading to langchain-google-genai."
+                )
+                return client_class
+            except (ImportError, AttributeError):
+                raise LLMDependencyError(
+                    "Google dependencies not found. Install with: pip install langchain-google-genai"
+                )
 
     def _create_google_client(
         self,
@@ -269,32 +300,10 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         governed: bool = False,
         single_dispatch: bool = False,
         owner: ObservedResources | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> Any:
         """Build Google client with optional single-dispatch controls."""
-        client_class: Any
-        try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-
-            client_class = ChatGoogleGenerativeAI
-        except ImportError:
-            if governed:
-                raise LLMDependencyError(
-                    "Governed calls require the verified langchain-google-genai wrapper"
-                )
-            try:
-                client_class = getattr(
-                    importlib.import_module("langchain_community.chat_models"),
-                    "ChatGoogleGenerativeAI",
-                )
-
-                self._logger.warning(
-                    "Using community LangChain import. Consider upgrading to langchain-google-genai."
-                )
-            except (ImportError, AttributeError):
-                raise LLMDependencyError(
-                    "Google dependencies not found. Install with: pip install langchain-google-genai"
-                )
-
+        client_class = self._load_google_client_class(governed)
         kwargs: Dict[str, Any] = {
             "model": model,
             "temperature": temperature,
@@ -307,6 +316,8 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
         if single_dispatch:
             # google-genai counts max_retries as total attempts.
             kwargs["max_retries"] = 1
+        if options:
+            kwargs.update(build_provider_option_kwargs("google", options))
         return client_class(**kwargs)
 
     def clear_cache(self) -> None:

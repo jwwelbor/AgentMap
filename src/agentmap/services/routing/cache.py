@@ -85,6 +85,7 @@ class RoutingCache:
         available_providers: List[str],
         provider_preference: List[str],
         cost_optimization: bool,
+        activity: Optional[str] = None,
     ) -> str:
         """
         Generate a cache key based on routing parameters.
@@ -96,12 +97,13 @@ class RoutingCache:
             available_providers: List of available providers
             provider_preference: Preferred providers
             cost_optimization: Whether cost optimization is enabled
+            activity: Optional activity name
 
         Returns:
             Cache key string
         """
         # Create a normalized representation of the routing parameters
-        key_data = {
+        key_data: Dict[str, Any] = {
             "task_type": task_type,
             "complexity": str(complexity),
             "prompt_hash": prompt_hash,
@@ -110,6 +112,8 @@ class RoutingCache:
             "provider_preference": provider_preference,
             "cost_optimization": cost_optimization,
         }
+        if activity is not None:
+            key_data["activity"] = activity
 
         # Create hash of the key data
         key_string = str(sorted(key_data.items()))
@@ -136,6 +140,7 @@ class RoutingCache:
         provider_preference: Optional[List[str]] = None,
         cost_optimization: bool = True,
         ttl: Optional[int] = None,
+        activity: Optional[str] = None,
     ) -> Optional[RoutingDecision]:
         """
         Get a cached routing decision if available and not expired.
@@ -148,6 +153,7 @@ class RoutingCache:
             provider_preference: Preferred providers
             cost_optimization: Whether cost optimization is enabled
             ttl: Custom TTL (uses default if None)
+            activity: Optional activity name
 
         Returns:
             Cached routing decision or None if not found/expired
@@ -163,6 +169,7 @@ class RoutingCache:
             available_providers,
             provider_preference,
             cost_optimization,
+            activity=activity,
         )
 
         entry = self._cache.get(cache_key)
@@ -202,6 +209,7 @@ class RoutingCache:
         decision: RoutingDecision,
         provider_preference: Optional[List[str]] = None,
         cost_optimization: bool = True,
+        activity: Optional[str] = None,
     ) -> None:
         """
         Cache a routing decision.
@@ -214,6 +222,7 @@ class RoutingCache:
             decision: The routing decision to cache
             provider_preference: Preferred providers
             cost_optimization: Whether cost optimization is enabled
+            activity: Optional activity name
         """
         if provider_preference is None:
             provider_preference = []
@@ -226,6 +235,7 @@ class RoutingCache:
             available_providers,
             provider_preference,
             cost_optimization,
+            activity=activity,
         )
 
         # Evict if at max size

@@ -376,7 +376,56 @@ routing:
 - Use `any` instead of individual tiers when you want the same model regardless of complexity
 - `fallbacks` is optional — if the primary fails, these are tried in order
 - `max_tokens` can be set at the tier level to apply to all candidates, or on individual candidates to override the tier value. Set to `0` for "no limit"
+- `options` is an optional per-target mapping of provider-specific request options placed next to `provider` and `model` on `primary` or any `fallbacks` entry. Options apply only to calls using that target, participate in client caching, carry through to streaming and governed streaming, and are validated when configuration loads
 - Activities take priority over task types. When both `activity` and `task_type` are set, `activity` is evaluated first
+
+### Per-target provider options
+
+Add `options` to `primary` or any `fallbacks` target to pass provider-specific request settings (such as Anthropic extended thinking and output effort, OpenAI reasoning effort, or Google thinking budget/level):
+
+```yaml
+routing:
+  activities:
+    gm_simple:
+      any:
+        primary:
+          provider: "anthropic"
+          model: "claude-haiku-4-5-20251001"
+          options:
+            thinking: { type: "disabled" }
+            output_config: { effort: "low" }
+        fallbacks:
+          - provider: "openai"
+            model: "gpt-5-mini"
+            options:
+              reasoning_effort: "low"
+
+    gm_complex:
+      any:
+        primary:
+          provider: "openai"
+          model: "gpt-5"
+          options:
+            reasoning_effort: "medium"
+
+    gm_research:
+      any:
+        primary:
+          provider: "google"
+          model: "gemini-2.5-flash"
+          options:
+            thinking_budget: 0
+            include_thoughts: false
+        fallbacks:
+          - provider: "google"
+            model: "gemini-3-pro-preview"
+            options:
+              thinking_level: "low"
+```
+
+- Unknown option keys for a provider or non-mapping `options` values fail at configuration load with an error naming the activity
+- Two activities using the same model with different `options` receive distinct cached clients; a target without `options` behaves identically to a default client
+- When a fallback target is taken, that fallback target's own `options` are used (the primary target's options are not carried over)
 
 Activities use the same complexity tiers (`low`, `medium`, `high`, `critical`) as the routing matrix, but instead of looking up a model from the matrix, they specify exact provider:model pairs. Use the `any` tier when the same model should handle all complexity levels.
 

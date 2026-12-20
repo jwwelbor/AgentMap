@@ -35,6 +35,7 @@ from inspect import isawaitable
 from typing import (
     Any,
     Awaitable,
+    Dict,
     Iterable,
     List,
     NoReturn,
@@ -67,6 +68,15 @@ class _LLMFallbackHost(Protocol):
         self, *args: Any, **kwargs: Any
     ) -> Iterable[Tuple[str, str]]: ...
 
+    def _build_fallback_entries(
+        self, *args: Any, **kwargs: Any
+    ) -> List[Dict[str, Any]]: ...
+
+    @staticmethod
+    def _apply_fallback_entry_config(
+        base_config: Dict[str, Any], entry: Dict[str, Any]
+    ) -> Dict[str, Any]: ...
+
 
 class LLMFallbackAsyncLadderMixin:
     """Async tiered-fallback ladder: walk the shared tier plan, materialize
@@ -80,8 +90,7 @@ class LLMFallbackAsyncLadderMixin:
 
     async def _try_fallback_tier(
         self,
-        fallback_provider: str,
-        fallback_model: str,
+        entry: Dict[str, Any],
         langchain_msgs: List[Any],
         get_provider_config_fn: Any,
         get_or_create_client_fn: Any,
@@ -99,13 +108,15 @@ class LLMFallbackAsyncLadderMixin:
         """
         client_resolved = False
         host = cast(_LLMFallbackHost, self)
+        fallback_provider = entry["provider"]
+        fallback_model = entry["model"]
         try:
             host._logger.warning(
                 f"Fallback tier: trying '{fallback_provider}:{fallback_model}'"
             )
-            config = get_provider_config_fn(fallback_provider)
-            config = dict(config)  # defensive copy — avoid mutating shared config
-            config["model"] = fallback_model
+            config = host._apply_fallback_entry_config(
+                get_provider_config_fn(fallback_provider), entry
+            )
             client = get_or_create_client_fn(fallback_provider, config)
             if isawaitable(client):
                 client = await client
@@ -141,6 +152,7 @@ class LLMFallbackAsyncLadderMixin:
         convert_messages_fn: Any,
         *,
         eligible_providers: Optional[Sequence[str]] = None,
+        fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> LLMResponse:
         """Async variant of tiered fallback preserving the sync fallback order.
@@ -171,6 +183,7 @@ class LLMFallbackAsyncLadderMixin:
             get_provider_config_fn,
             get_or_create_client_fn,
             eligible_providers,
+            fallback_candidates,
         )
 
     async def _run_fallback_ladder_async(
@@ -182,6 +195,7 @@ class LLMFallbackAsyncLadderMixin:
         get_provider_config_fn: Any,
         get_or_create_client_fn: Any,
         eligible_providers: Optional[Sequence[str]],
+        fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> LLMResponse:
         """Walk the shared tier plan; return the first success or raise via
         ``_raise_fallback_exhausted``.
@@ -195,13 +209,17 @@ class LLMFallbackAsyncLadderMixin:
         last_attempted_model = original_model
         last_error: Exception = error
 
-        for fallback_provider, fallback_model in host._build_tier_plan(
-            original_provider, original_model, eligible_providers
+        for entry in host._build_fallback_entries(
+            original_provider,
+            original_model,
+            eligible_providers,
+            fallback_candidates,
         ):
+            fallback_provider = entry["provider"]
+            fallback_model = entry["model"]
             attempted_fallbacks.append(f"{fallback_provider}:{fallback_model}")
             response, tier_error, client_resolved = await self._try_fallback_tier(
-                fallback_provider,
-                fallback_model,
+                entry,
                 langchain_msgs,
                 get_provider_config_fn,
                 get_or_create_client_fn,

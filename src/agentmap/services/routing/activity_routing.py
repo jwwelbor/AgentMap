@@ -5,6 +5,8 @@ This module provides the ActivityRoutingTable class for resolving
 ordered provider/model candidates based on activity configuration.
 """
 
+import copy
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agentmap.services.config.llm_routing_config_service import LLMRoutingConfigService
@@ -92,6 +94,9 @@ class ActivityRoutingTable:
                     resolved_max_tokens = tier_max_tokens
                 if resolved_max_tokens is not None:
                     entry["max_tokens"] = resolved_max_tokens
+                candidate_options = candidate.get("options")
+                if isinstance(candidate_options, Mapping) and candidate_options:
+                    entry["options"] = copy.deepcopy(dict(candidate_options))
                 ordered.append(entry)
 
         return ordered
