@@ -3933,9 +3933,12 @@ class LLMService:
         """Extract the provider's normalized stop/finish reason, if any.
 
         Reads ``response.response_metadata`` and returns the first of
-        ``stop_reason`` (Anthropic) or ``finish_reason`` (OpenAI / Google)
-        that is present. Returns ``None`` when metadata is absent or carries
-        no recognized key. Used by callers for truncation detection.
+        ``stop_reason`` (Anthropic) or ``finish_reason`` (OpenAI Chat
+        Completions / Google) that is present. For OpenAI Responses API
+        replies, maps ``status == "incomplete"`` to
+        ``incomplete_details.reason`` (or ``"incomplete"``), and maps
+        ``"failed"`` / ``"cancelled"`` similarly while leaving ``"completed"``
+        as normal (``None``).
         """
         resp_meta = getattr(response, "response_metadata", None)
         if not isinstance(resp_meta, dict):
@@ -3943,7 +3946,14 @@ class LLMService:
         value = resp_meta.get("stop_reason")
         if value is None:
             value = resp_meta.get("finish_reason")
-        return str(value) if value is not None else None
+        if value is not None:
+            return str(value)
+        status = resp_meta.get("status")
+        if status in {"incomplete", "failed", "cancelled"}:
+            details = resp_meta.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, Mapping) else None
+            return str(reason) if reason else str(status)
+        return None
 
     def get_available_providers(self) -> List[str]:
         """
@@ -4102,10 +4112,14 @@ class LLMService:
             return _metadata_string(response_metadata, "id")
 
         if provider == "openai":
-            # OpenAI puts request ID in response headers
+            # OpenAI puts request ID in response headers; fall back to
+            # response_metadata["id"] (e.g. Responses API "resp_...") when absent.
             headers = response_metadata.get("headers", {})
             if isinstance(headers, Mapping):
-                return _metadata_string(headers, "x-request-id")
+                request_id = _metadata_string(headers, "x-request-id")
+                if request_id:
+                    return request_id
+            return _metadata_string(response_metadata, "id")
 
         if provider == "google":
             return _metadata_string(response_metadata, "request_id")
