@@ -164,6 +164,7 @@ class ApplicationContainer(containers.DeclarativeContainer):
         app_config_service=_expose(_core, "app_config_service"),
         agent_factory_service=_agent_factory_service,
         llm_service=_expose(_llm, "llm_service"),
+        jev_classification_service=_expose(_llm, "jev_classification_service"),
         storage_service_manager=_expose(_storage, "storage_service_manager"),
         host_protocol_configuration_service=_expose(
             _host_registry, "host_protocol_configuration_service"
@@ -239,6 +240,7 @@ class ApplicationContainer(containers.DeclarativeContainer):
     routing_cache = _expose(_llm, "routing_cache")
     llm_routing_service = _expose(_llm, "llm_routing_service")
     llm_service = _expose(_llm, "llm_service")
+    jev_classification_service = _expose(_llm, "jev_classification_service")
 
     # --- Host registry re-exports ----------------------------------------------
 

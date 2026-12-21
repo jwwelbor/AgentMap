@@ -381,13 +381,21 @@ class LLMRoutingService:
         available_keys = set(map(canonicalize_provider, available_providers))
 
         # 1) Activity-driven plan (primary + fallbacks)
-        for entry in activity_table.plan(ctx.activity, complexity_key):
+        activity_plan = activity_table.plan(ctx.activity, complexity_key)
+        unavailable_activity_providers: List[str] = []
+        for entry in activity_plan:
             provider = entry.get("provider")
             model = entry.get("model")
             if not provider or not model:
                 continue
             provider_key = canonicalize_provider(provider)
             if provider_key not in available_keys:
+                self._logger.warning(
+                    "Activity '%s' provider '%s' is unavailable; skipping candidate",
+                    ctx.activity,
+                    provider,
+                )
+                unavailable_activity_providers.append(str(provider))
                 continue
             entry_options = entry.get("options")
             activity_key = (
@@ -405,6 +413,13 @@ class LLMRoutingService:
             ordered.append(candidate)
             seen_activity_keys.add(activity_key)
             seen_pairs.add((provider_key, model))
+
+        if activity_plan and not ordered:
+            missing = ", ".join(dict.fromkeys(unavailable_activity_providers))
+            raise LLMConfigurationError(
+                f"Activity '{ctx.activity}' has no available configured provider "
+                f"(unavailable: {missing or 'none'})"
+            )
 
         # 2) Matrix-based backstops for remaining providers
         for provider in available_providers:

@@ -75,31 +75,34 @@ _ANTHROPIC_MODEL_KWARG_OPTIONS: frozenset[str] = frozenset(
     }
 )
 
+_OPENAI_OPTIONS: frozenset[str] = frozenset(
+    {
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "logit_bias",
+        "top_p",
+        "reasoning_effort",
+        "reasoning",
+        "verbosity",
+        "stop",
+        "extra_body",
+        "disabled_params",
+        "context_management",
+        "include",
+        "service_tier",
+        "store",
+        "truncation",
+        "use_responses_api",
+    }
+)
+
 KNOWN_PROVIDER_OPTIONS: Mapping[str, frozenset[str]] = {
     "anthropic": _ANTHROPIC_DIRECT_OPTIONS | _ANTHROPIC_MODEL_KWARG_OPTIONS,
-    "openai": frozenset(
-        {
-            "presence_penalty",
-            "frequency_penalty",
-            "seed",
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "top_p",
-            "reasoning_effort",
-            "reasoning",
-            "verbosity",
-            "stop",
-            "extra_body",
-            "disabled_params",
-            "context_management",
-            "include",
-            "service_tier",
-            "store",
-            "truncation",
-            "use_responses_api",
-        }
-    ),
+    "openai": _OPENAI_OPTIONS,
+    "openrouter": _OPENAI_OPTIONS,
     "google": frozenset(
         {
             "top_p",

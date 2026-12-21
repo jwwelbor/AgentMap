@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from agentmap.services.config.llm_routing_config_service import (
         LLMRoutingConfigService,
     )
+    from agentmap.services.llm.jev_classification_service import (
+        JevClassificationService,
+    )
     from agentmap.services.llm_batch_repository import BatchHandleRepository
     from agentmap.services.llm_service import LLMService
     from agentmap.services.routing.cache import RoutingCache
@@ -311,5 +314,28 @@ class LLMContainer(containers.DeclarativeContainer):
         gemini_batch_adapter,
         batch_handle_repository,
         budget_guard,
+        attempt_file_logger,
+    )
+
+    @staticmethod
+    def _create_jev_classification_service(
+        app_config_service: Any,
+        logging_service: Any,
+        attempt_lifecycle: Any = None,
+    ) -> JevClassificationService:
+        from agentmap.services.llm.jev_classification_service import (
+            JevClassificationService,
+        )
+
+        return JevClassificationService(
+            app_config_service,
+            logging_service,
+            attempt_lifecycle=attempt_lifecycle,
+        )
+
+    jev_classification_service = providers.Singleton(
+        _create_jev_classification_service,
+        app_config_service,
+        logging_service,
         attempt_file_logger,
     )

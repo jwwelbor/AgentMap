@@ -65,6 +65,7 @@ class FeaturesRegistryService:
         self.features_registry.set_provider_status("llm", "openai", False, False)
         self.features_registry.set_provider_status("llm", "anthropic", False, False)
         self.features_registry.set_provider_status("llm", "google", False, False)
+        self.features_registry.set_provider_status("llm", "openrouter", False, False)
 
         # Set up default storage providers (core ones always available)
         self.features_registry.set_provider_status("storage", "csv", True, True)

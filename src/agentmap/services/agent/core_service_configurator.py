@@ -4,6 +4,7 @@ from typing import Any, Optional, Set
 
 from agentmap.services.protocols import (
     BlobStorageCapableAgent,
+    JevCapableAgent,
     LLMCapableAgent,
     OrchestrationCapableAgent,
     PromptCapableAgent,
@@ -42,6 +43,12 @@ class CoreServiceConfigurator:
             "blob storage service",
             "configure_blob_storage_service",
         ),
+        ServiceConfigSpec(
+            JevCapableAgent,
+            "jev_classification_service",
+            "Jev classification service",
+            "configure_jev_classification_service",
+        ),
     ]
 
     # Mapping from service_attr to canonical service names used in declarations
@@ -59,6 +66,11 @@ class CoreServiceConfigurator:
         },
         "orchestrator_service": {"orchestrator", "orchestrator_service"},
         "blob_storage_service": {"blob", "blob_storage", "blob_storage_service"},
+        "jev_classification_service": {
+            "jev",
+            "jev_classification",
+            "jev_classification_service",
+        },
     }
 
     def __init__(
@@ -69,12 +81,14 @@ class CoreServiceConfigurator:
         prompt_manager_service: Optional[Any] = None,
         orchestrator_service: Optional[Any] = None,
         blob_storage_service: Optional[Any] = None,
+        jev_classification_service: Optional[Any] = None,
     ):
         self.llm_service = llm_service
         self.storage_service_manager = storage_service_manager
         self.prompt_manager_service = prompt_manager_service
         self.orchestrator_service = orchestrator_service
         self.blob_storage_service = blob_storage_service
+        self.jev_classification_service = jev_classification_service
         self.logger = logging_service.get_class_logger(self)
 
     def _should_check_service(

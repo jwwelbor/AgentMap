@@ -26,6 +26,7 @@ class GraphAgentContainer(containers.DeclarativeContainer):
     app_config_service: Any = providers.Dependency()
     agent_factory_service: Any = providers.Object(None)
     llm_service: Any = providers.Dependency()
+    jev_classification_service: Any = providers.Object(None)
     storage_service_manager: Any = providers.Dependency()
     host_protocol_configuration_service: Any = providers.Dependency()
     prompt_manager_service: Any = providers.Dependency()
@@ -78,6 +79,7 @@ class GraphAgentContainer(containers.DeclarativeContainer):
         orchestrator_service: Any,
         graph_checkpoint_service: Any,
         blob_storage_service: Any,
+        jev_classification_service: Any = None,
     ) -> AgentServiceInjectionService:
         from agentmap.services.agent.agent_service_injection_service import (
             AgentServiceInjectionService,
@@ -92,6 +94,7 @@ class GraphAgentContainer(containers.DeclarativeContainer):
             orchestrator_service,
             graph_checkpoint_service,
             blob_storage_service,
+            jev_classification_service=jev_classification_service,
         )
 
     agent_service_injection_service = providers.Singleton(
@@ -104,6 +107,7 @@ class GraphAgentContainer(containers.DeclarativeContainer):
         orchestrator_service,
         graph_checkpoint_service,
         blob_storage_service,
+        jev_classification_service,
     )
 
     @staticmethod

@@ -102,6 +102,8 @@ class LLMAttemptFileLogger:
             "was_success": success,
             "error_message": error_message,
         }
+        if outcome.provider_reported_cost is not None:
+            record["provider_reported_cost"] = str(outcome.provider_reported_cost)
         if not success:
             record["http_status"] = http_status
         try:

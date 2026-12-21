@@ -4,7 +4,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 from agentmap.models.llm_attempt import LLMResponseEvidence
@@ -22,6 +22,13 @@ _FIELDS: Dict[str, Tuple[str, Dict[str, str]]] = {
         },
     ),
     "openai": (
+        "usage",
+        {
+            "input_tokens": "prompt_tokens",
+            "output_tokens": "completion_tokens",
+        },
+    ),
+    "openrouter": (
         "usage",
         {
             "input_tokens": "prompt_tokens",
@@ -100,12 +107,13 @@ def _provider_measurements(
     fields: Dict[str, str],
 ) -> Dict[str, Any]:
     """Copy present provider fields without validating or defaulting counts."""
+    is_openai_like = provider in {"openai", "openrouter"}
     details_key = "prompt_tokens_details"
-    if provider == "openai" and _is_openai_responses(payload, source):
+    if is_openai_like and _is_openai_responses(payload, source):
         fields = _OPENAI_RESPONSES_FIELDS
         details_key = "input_tokens_details"
     values = {target: source[key] for target, key in fields.items() if key in source}
-    if provider == "openai":
+    if is_openai_like:
         _extract_openai_cache_read(source, details_key, values)
     if provider == "google" and "thoughtsTokenCount" in source:
         values["output_tokens"] = (
@@ -198,7 +206,10 @@ def _inclusive_cache_pricing_usage(
     usage: LLMUsage, values: Mapping[str, Any], provider: str
 ) -> Optional[LLMUsage]:
     """Subtract inclusive cache tokens in a pricing copy of the measurements."""
-    if provider not in {"openai", "google"} or "cache_read_input_tokens" not in values:
+    if (
+        provider not in {"openai", "openrouter", "google"}
+        or "cache_read_input_tokens" not in values
+    ):
         return usage
     cached, total = usage.cache_read_input_tokens, usage.input_tokens
     if cached is None or total is None or cached > total:
@@ -222,3 +233,26 @@ def pricing_usage(
     if not _required_buckets_are_priceable(usage, values, rates):
         return None
     return _inclusive_cache_pricing_usage(usage, values, provider)
+
+
+def parse_non_negative_decimal(raw: Any) -> Optional[Decimal]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() and value >= 0 else None
+
+
+def extract_provider_reported_cost(
+    provider: str, evidence: LLMResponseEvidence
+) -> Optional[Decimal]:
+    """Return provider-reported cost from response evidence when present."""
+    if provider != "openrouter" or not isinstance(evidence, LLMResponseEvidence):
+        return None
+    payload = _decode_payload(evidence)
+    usage = payload.get("usage") if isinstance(payload, Mapping) else None
+    if not isinstance(usage, Mapping):
+        return None
+    return parse_non_negative_decimal(usage.get("cost"))

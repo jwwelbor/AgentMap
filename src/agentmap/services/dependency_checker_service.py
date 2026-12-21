@@ -63,7 +63,7 @@ class DependencyCheckerService:
         else:
             available_providers = []
             all_missing = []
-            for provider_name in ["openai", "anthropic", "google"]:
+            for provider_name in ["openai", "anthropic", "google", "openrouter"]:
                 available, missing = self._validate_llm_provider(provider_name)
                 self.features_registry.set_provider_validated(
                     "llm", provider_name, available

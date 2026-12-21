@@ -21,6 +21,8 @@ from agentmap.services.llm.observed_clients import (
 from agentmap.services.llm.provider_options import build_provider_option_kwargs
 from agentmap.services.logging_service import LoggingService
 
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
 
 class LLMClientFactory(GovernedClientLifecycleMixin):
     """Factory for creating and caching LangChain LLM clients."""
@@ -118,13 +120,9 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
 
         try:
             builder = self._client_builder(provider)
-            builder_kwargs: Dict[str, Any] = {}
-            if governed:
-                builder_kwargs.update(governed=True, owner=owner)
-            elif single_dispatch:
-                builder_kwargs["single_dispatch"] = True
-            if options:
-                builder_kwargs["options"] = options
+            builder_kwargs = self._extra_builder_kwargs(
+                provider, config, governed, single_dispatch, owner, options
+            )
             return builder(
                 api_key, model, temperature, max_tokens, streaming, **builder_kwargs
             )
@@ -135,10 +133,46 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
                 f"Install with: pip install agentmap[{provider}]"
             ) from e
 
+    @staticmethod
+    def _extra_builder_kwargs(
+        provider: str,
+        config: Dict[str, Any],
+        governed: bool,
+        single_dispatch: bool,
+        owner: ObservedResources | None,
+        options: Any,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {}
+        if governed:
+            kwargs.update(governed=True, owner=owner)
+        elif single_dispatch:
+            kwargs["single_dispatch"] = True
+        if options:
+            kwargs["options"] = options
+        if provider == "openrouter":
+            kwargs["base_url"] = config.get("base_url") or OPENROUTER_BASE_URL
+            headers = LLMClientFactory._openrouter_headers(config)
+            if headers:
+                kwargs["default_headers"] = headers
+        return kwargs
+
+    @staticmethod
+    def _openrouter_headers(config: Dict[str, Any]) -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        raw = config.get("default_headers")
+        if isinstance(raw, Mapping):
+            headers.update({str(k): str(v) for k, v in raw.items() if v})
+        if config.get("http_referer"):
+            headers["HTTP-Referer"] = str(config["http_referer"])
+        if config.get("app_title"):
+            headers["X-Title"] = str(config["app_title"])
+        return headers
+
     def _client_builder(self, provider: str) -> Callable[..., Any]:
         """Select the supported provider constructor."""
-        builders = {
+        builders: Dict[str, Callable[..., Any]] = {
             "openai": self._create_openai_client,
+            "openrouter": self._create_openrouter_client,
             "anthropic": self._create_anthropic_client,
             "google": self._create_google_client,
         }
@@ -200,6 +234,43 @@ class LLMClientFactory(GovernedClientLifecycleMixin):
             kwargs["stream_options"] = {"include_usage": True}
         if options:
             kwargs.update(build_provider_option_kwargs("openai", options))
+        return client_class(**kwargs)
+
+    def _create_openrouter_client(
+        self,
+        api_key: str,
+        model: str,
+        temperature: float,
+        max_tokens: int | None = None,
+        streaming: bool = False,
+        *,
+        governed: bool = False,
+        single_dispatch: bool = False,
+        owner: ObservedResources | None = None,
+        options: Mapping[str, Any] | None = None,
+        base_url: str = OPENROUTER_BASE_URL,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> Any:
+        """Build OpenRouter client reusing OpenAI's Chat Completions wrapper."""
+        client_class = self._load_openai_client_class(governed)
+        kwargs: Dict[str, Any] = {
+            "model_name": model,
+            "temperature": temperature,
+            "openai_api_key": api_key,
+            "openai_api_base": base_url or OPENROUTER_BASE_URL,
+        }
+        if default_headers:
+            kwargs["default_headers"] = dict(default_headers)
+        if governed:
+            kwargs.update(governed_openai_kwargs(owner))
+        elif single_dispatch:
+            kwargs["max_retries"] = 0
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if streaming:
+            kwargs["stream_options"] = {"include_usage": True}
+        if options:
+            kwargs.update(build_provider_option_kwargs("openrouter", options))
         return client_class(**kwargs)
 
     def _load_anthropic_client_class(self) -> Any:

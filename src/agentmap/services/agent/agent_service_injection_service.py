@@ -43,6 +43,7 @@ class AgentServiceInjectionService:
         orchestrator_service: Optional[Any] = None,
         graph_checkpoint_service: Optional[Any] = None,
         blob_storage_service: Optional[Any] = None,
+        jev_classification_service: Optional[Any] = None,
     ):
         """
         Initialize agent service injection service.
@@ -67,6 +68,7 @@ class AgentServiceInjectionService:
         self.orchestrator_service = orchestrator_service
         self.graph_checkpoint_service = graph_checkpoint_service
         self.blob_storage_service = blob_storage_service
+        self.jev_classification_service = jev_classification_service
 
         # Host services (optional)
         self.host_protocol_configuration = host_protocol_configuration_service
@@ -80,6 +82,7 @@ class AgentServiceInjectionService:
             prompt_manager_service=prompt_manager_service,
             orchestrator_service=orchestrator_service,
             blob_storage_service=blob_storage_service,
+            jev_classification_service=jev_classification_service,
         )
 
         self._storage_configurator = StorageServiceConfigurator(

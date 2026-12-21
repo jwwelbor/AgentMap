@@ -324,7 +324,7 @@ class TestLLMServiceEnhanced(unittest.TestCase):
                 model="claude-opus-4-6",  # From routing decision
                 temperature=None,
                 routing_context=routing_context,
-                eligible_providers=["openai", "anthropic", "google"],
+                eligible_providers=["openai", "anthropic", "google", "openrouter"],
                 cache_system_prompt=False,
             )
 
@@ -358,7 +358,7 @@ class TestLLMServiceEnhanced(unittest.TestCase):
                 model="gpt-4o-mini",
                 temperature=None,
                 routing_context=routing_context,
-                eligible_providers=["openai", "anthropic", "google"],
+                eligible_providers=["openai", "anthropic", "google", "openrouter"],
                 cache_system_prompt=False,
             )
 

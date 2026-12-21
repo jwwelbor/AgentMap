@@ -772,7 +772,7 @@ def test_valid_options_and_provider_aliases_pass_config_load():
     }
     cfg = _make_routing_config_service(activities)
     assert "gm_aliases" in cfg.get_activities_config()
-    assert set(KNOWN_PROVIDER_OPTIONS) == {"anthropic", "openai", "google"}
+    assert set(KNOWN_PROVIDER_OPTIONS) == {"anthropic", "openai", "google", "openrouter"}
 
 
 def test_client_factory_rejects_unknown_option_directly():

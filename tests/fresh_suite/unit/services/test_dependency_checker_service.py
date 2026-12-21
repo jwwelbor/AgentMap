@@ -441,13 +441,15 @@ class TestDependencyCheckerService(unittest.TestCase):
             self.assertIn("openai", results)
             self.assertIn("anthropic", results)
             self.assertIn("google", results)
+            self.assertIn("openrouter", results)
             self.assertTrue(results["openai"])
             self.assertTrue(results["anthropic"])
             self.assertFalse(results["google"])
+            self.assertFalse(results["openrouter"])
 
             # Verify registry updates were called
             self.assertEqual(
-                self.mock_features_registry_service.set_provider_validated.call_count, 3
+                self.mock_features_registry_service.set_provider_validated.call_count, 4
             )
 
     def test_discover_and_validate_providers_storage(self):

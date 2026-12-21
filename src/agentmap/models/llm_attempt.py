@@ -67,6 +67,7 @@ class LLMAttemptOutcome:
     cost_usd: Optional[Decimal] = None
     cost_amount: Optional[Decimal] = None
     cost_currency: Optional[str] = None
+    provider_reported_cost: Optional[Decimal] = None
     provider_request_id: Optional[str] = None
     error_type: Optional[str] = None
     error_message: Optional[str] = field(default=None, repr=False)

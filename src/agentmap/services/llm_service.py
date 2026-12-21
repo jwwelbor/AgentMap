@@ -93,6 +93,7 @@ from agentmap.services.llm.governed_accounting import (
     governed_rates,
     invoke_accounted_attempt,
 )
+from agentmap.services.llm.usage_presence import parse_non_negative_decimal
 from agentmap.services.llm.governed_stream import GovernedStreamAttempt, open_attempts
 from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
@@ -1566,6 +1567,9 @@ class LLMService:
                     classification="text" if result else "empty",
                     usage=usage,
                     **self._attempt_log_cost_fields(cost),
+                    provider_reported_cost=self._extract_provider_reported_cost(
+                        response, provider
+                    ),
                     response_datetime=response_datetime,
                 ),
             )
@@ -2030,7 +2034,7 @@ class LLMService:
             )
             raise
         await self._settle_file_logged_async_success(
-            logger, attempt_id, result, response_datetime, provider, model
+            logger, attempt_id, result, raw_response, response_datetime, provider, model
         )
         return result
 
@@ -2127,17 +2131,24 @@ class LLMService:
         logger: LLMAttemptLifecycleProtocol,
         attempt_id: str,
         result: LLMResponse,
+        raw_response: List[Any],
         response_datetime: List[datetime],
         provider: str,
         model: str,
     ) -> None:
         cost = self._calculate_attempt_log_cost(result.usage, provider, model)
+        reported_cost = (
+            self._extract_provider_reported_cost(raw_response[0], provider)
+            if raw_response
+            else None
+        )
         await logger.after_attempt(
             attempt_id,
             LLMAttemptOutcome(
                 classification=result.text_status,
                 usage=result.usage,
                 **self._attempt_log_cost_fields(cost),
+                provider_reported_cost=reported_cost,
                 response_datetime=response_datetime[0] if response_datetime else None,
             ),
         )
@@ -4111,9 +4122,9 @@ class LLMService:
             # Anthropic puts message ID directly in metadata
             return _metadata_string(response_metadata, "id")
 
-        if provider == "openai":
-            # OpenAI puts request ID in response headers; fall back to
-            # response_metadata["id"] (e.g. Responses API "resp_...") when absent.
+        if provider in {"openai", "openrouter"}:
+            # OpenAI / OpenRouter put request ID in response headers; fall back to
+            # response_metadata["id"] (e.g. "resp_..." or "gen-...") when absent.
             headers = response_metadata.get("headers", {})
             if isinstance(headers, Mapping):
                 request_id = _metadata_string(headers, "x-request-id")
@@ -4131,6 +4142,21 @@ class LLMService:
                 return value
 
         return None
+
+    @staticmethod
+    def _extract_provider_reported_cost(
+        response: Any, provider: str
+    ) -> Optional[Decimal]:
+        """Extract provider-reported cost from response metadata (OpenRouter)."""
+        if provider != "openrouter":
+            return None
+        resp_meta = getattr(response, "response_metadata", None)
+        if not isinstance(resp_meta, Mapping):
+            return None
+        token_usage = resp_meta.get("token_usage")
+        if not isinstance(token_usage, Mapping):
+            return None
+        return parse_non_negative_decimal(token_usage.get("cost"))
 
     def _record_llm_response_attributes(
         self, response: Any, provider: str, model: str = "unknown"

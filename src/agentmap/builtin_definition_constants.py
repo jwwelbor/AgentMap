@@ -448,6 +448,7 @@ class BuiltinDefinitionConstants:
     # Technical dependency mappings
     LLM_PROVIDER_DEPENDENCIES = {
         "openai": ["langchain_openai"],
+        "openrouter": ["langchain_openai"],
         "anthropic": ["langchain_anthropic"],
         "google": ["langchain_google_genai"],
         "langchain": ["langchain_core"],
