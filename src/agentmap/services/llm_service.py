@@ -40,7 +40,11 @@ from agentmap.exceptions import (
     LLMServiceError,
     LLMTimeoutError,
 )
-from agentmap.models.llm_attempt import LLMAttemptDescription, LLMAttemptOutcome
+from agentmap.models.llm_attempt import (
+    LLMAttemptDescription,
+    LLMAttemptOutcome,
+    LLMResponseEvidence,
+)
 from agentmap.models.llm_batch import (
     LLMBatchHandle,
     LLMBatchResult,
@@ -123,6 +127,8 @@ from agentmap.services.llm_client_factory import LLMClientFactory
 from agentmap.services.llm_error_utils import (
     _sanitize_error_message,
     classify_llm_error,
+    extract_provider_error_message,
+    extract_provider_http_status,
     is_retryable,
 )
 from agentmap.services.llm_fallback_handler import LLMFallbackHandler
@@ -1485,12 +1491,25 @@ class LLMService:
             response_datetime = datetime.now(timezone.utc)
         except BaseException as error:
             if attempt_id is not None and logger is not None:
+                is_provider_exc = isinstance(error, Exception)
                 logger.after_attempt_sync(
                     attempt_id,
                     LLMAttemptOutcome(
                         classification="provider_error",
                         error_type=type(error).__name__,
+                        error_message=(
+                            extract_provider_error_message(error)
+                            if is_provider_exc
+                            else None
+                        ),
                         response_datetime=self._provider_error_response_datetime(error),
+                        response_evidence=LLMResponseEvidence(
+                            http_status=(
+                                extract_provider_http_status(error)
+                                if is_provider_exc
+                                else None
+                            )
+                        ),
                     ),
                 )
             raise
@@ -2076,6 +2095,9 @@ class LLMService:
             else "receipt_error" if raw_response else "provider_error"
         )
         cost = self._calculate_attempt_log_cost(usage, provider, model)
+        is_provider_exc = (
+            classification == "provider_error" and isinstance(error, Exception)
+        )
         await logger.after_attempt(
             attempt_id,
             LLMAttemptOutcome(
@@ -2083,10 +2105,18 @@ class LLMService:
                 usage=usage,
                 **self._attempt_log_cost_fields(cost),
                 error_type=type(error).__name__,
+                error_message=(
+                    extract_provider_error_message(error) if is_provider_exc else None
+                ),
                 response_datetime=(
                     response_datetime[0]
                     if response_datetime
                     else self._provider_error_response_datetime(error)
+                ),
+                response_evidence=LLMResponseEvidence(
+                    http_status=(
+                        extract_provider_http_status(error) if is_provider_exc else None
+                    )
                 ),
             ),
         )
@@ -2465,19 +2495,32 @@ class LLMService:
                             ),
                         )
                     else:
+                        is_provider_exc = isinstance(e, Exception)
                         await attempt_logger.after_attempt(
                             attempt_id,
                             LLMAttemptOutcome(
                                 classification=(
                                     "cancelled"
-                                    if not isinstance(e, Exception)
+                                    if not is_provider_exc
                                     else "provider_error"
                                 ),
                                 error_type=type(e).__name__,
+                                error_message=(
+                                    extract_provider_error_message(e)
+                                    if is_provider_exc
+                                    else None
+                                ),
                                 response_datetime=(
                                     datetime.now(timezone.utc)
                                     if first_chunk_delivered
                                     else self._provider_error_response_datetime(e)
+                                ),
+                                response_evidence=LLMResponseEvidence(
+                                    http_status=(
+                                        extract_provider_http_status(e)
+                                        if is_provider_exc
+                                        else None
+                                    )
                                 ),
                             ),
                         )

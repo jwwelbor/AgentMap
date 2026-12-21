@@ -69,6 +69,7 @@ class LLMAttemptOutcome:
     cost_currency: Optional[str] = None
     provider_request_id: Optional[str] = None
     error_type: Optional[str] = None
+    error_message: Optional[str] = field(default=None, repr=False)
     response_datetime: Optional[datetime] = None
     cleanup_failed: bool = False
     response_evidence: LLMResponseEvidence = field(default_factory=LLMResponseEvidence)

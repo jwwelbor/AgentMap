@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from agentmap.models.llm_attempt import LLMAttemptDescription, LLMAttemptOutcome
+from agentmap.services.llm_error_utils import redact_provider_error_message
 
 
 @dataclass(frozen=True)
@@ -60,18 +61,34 @@ class LLMAttemptFileLogger:
         ):
             response_datetime = datetime.now(timezone.utc)
         error_message = None
+        http_status = outcome.response_evidence.http_status
         if not success:
-            error_type = self._SAFE_ERROR_TYPE.sub(
-                "", outcome.error_type or "ProviderError"
+            error_type = (
+                self._SAFE_ERROR_TYPE.sub("", outcome.error_type or "ProviderError")
+                or "ProviderError"
             )
-            error_message = f"Provider attempt failed ({error_type or 'ProviderError'})"
+            header = (
+                f"{error_type}, {http_status}"
+                if http_status is not None
+                else error_type
+            )
+            detail = (
+                redact_provider_error_message(outcome.error_message)
+                if outcome.error_message
+                else ""
+            )
+            error_message = (
+                f"Provider attempt failed ({header}): {detail}"
+                if detail
+                else f"Provider attempt failed ({header})"
+            )
 
         cost_amount = outcome.cost_amount
         cost_currency = outcome.cost_currency
         if cost_amount is None and outcome.cost_usd is not None:
             cost_amount, cost_currency = outcome.cost_usd, "USD"
 
-        record = {
+        record: Dict[str, Any] = {
             "request_datetime": pending.request_datetime.isoformat(),
             "response_datetime": (
                 response_datetime.isoformat() if response_datetime else None
@@ -85,6 +102,8 @@ class LLMAttemptFileLogger:
             "was_success": success,
             "error_message": error_message,
         }
+        if not success:
+            record["http_status"] = http_status
         try:
             self._append_record(pending.request_datetime, record)
         except OSError as error:
