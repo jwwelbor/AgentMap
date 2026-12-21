@@ -25,14 +25,22 @@ send-path support -- that is T-E05-F06-006. This module only supplies the
 receive-side extraction and receipt normalization.
 """
 
+import copy
 import logging
 from collections.abc import Mapping
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from agentmap.models.llm_execution import ResponseTextStatus
 from agentmap.models.llm_tool_call import LLMToolCall
 
 logger = logging.getLogger(__name__)
+
+# Allowlisted ``AIMessage.additional_kwargs`` keys that a provider requires
+# echoed back on the assistant turn of a multi-turn tool loop. Values are
+# treated as opaque and never logged.
+KNOWN_ASSISTANT_PROVIDER_METADATA_KEYS: frozenset[str] = frozenset(
+    {"__gemini_function_call_thought_signatures__"}
+)
 
 
 def extract_tool_calls(response: Any) -> Optional[List[LLMToolCall]]:
@@ -81,6 +89,28 @@ def extract_tool_calls(response: Any) -> Optional[List[LLMToolCall]]:
         extracted.append(LLMToolCall(id=call_id, name=name, arguments=arguments))
 
     return extracted or None
+
+
+def filter_assistant_provider_metadata(
+    raw: Any,
+) -> Optional[Dict[str, Any]]:
+    """Copy only allowlisted, non-empty assistant-turn metadata entries."""
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    filtered: Dict[str, Any] = {}
+    for key in KNOWN_ASSISTANT_PROVIDER_METADATA_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, Mapping) and value:
+            filtered[key] = copy.deepcopy(dict(value))
+    return filtered or None
+
+
+def extract_provider_metadata(response: Any) -> Optional[Dict[str, Any]]:
+    """Extract allowlisted opaque round-trip metadata from a provider response."""
+    additional_kwargs = getattr(response, "additional_kwargs", None)
+    return filter_assistant_provider_metadata(additional_kwargs)
 
 
 def normalize_response_content(response: Any) -> Tuple[str, ResponseTextStatus]:

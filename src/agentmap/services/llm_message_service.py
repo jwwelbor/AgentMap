@@ -12,6 +12,9 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from agentmap.exceptions import LLMServiceError
+from agentmap.services.llm.tool_call_extraction import (
+    filter_assistant_provider_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +178,15 @@ class LLMMessageService:
             return ToolMessage(content=content, tool_call_id=tool_call_id)
         if role == "assistant":
             tool_calls = msg.get("tool_calls")
+            additional_kwargs = filter_assistant_provider_metadata(
+                msg.get("provider_metadata")
+            )
+            ai_kwargs: Dict[str, Any] = {}
             if tool_calls:
-                return AIMessage(content=content, tool_calls=tool_calls)
-            return AIMessage(content=content)
+                ai_kwargs["tool_calls"] = tool_calls
+            if additional_kwargs:
+                ai_kwargs["additional_kwargs"] = additional_kwargs
+            return AIMessage(content=content, **ai_kwargs)
         return HumanMessage(content=content)  # default to user
 
     @staticmethod

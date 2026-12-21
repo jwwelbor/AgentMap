@@ -112,6 +112,7 @@ from agentmap.services.llm.telemetry_lifecycle import (
     close_span_preserving_primary,
 )
 from agentmap.services.llm.tool_call_extraction import (
+    extract_provider_metadata,
     extract_tool_calls,
     normalize_response_content,
 )
@@ -2153,13 +2154,11 @@ class LLMService:
     ) -> LLMResponse:
         """Record a successful raw response and construct its safe receipt."""
         text, text_status = normalize_response_content(response)
-
         was_open = self._circuit_breaker.is_open(provider, model)
         self._circuit_breaker.record_success(provider, model)
         self._record_circuit_breaker_metric_on_close(was_open, provider, model)
         self._record_duration_metric(duration, provider, model)
         self._record_llm_response_attributes(response, provider, model)
-
         resp_meta = getattr(response, "response_metadata", None)
         req_id = (
             self._extract_provider_request_id(resp_meta, provider)
@@ -2190,6 +2189,7 @@ class LLMService:
             cost=cost,
             tool_calls=extract_tool_calls(response),
             text_status=text_status,
+            provider_metadata=extract_provider_metadata(response),
         )
 
     def _observe_successful_receipt(self, *receipt: Any) -> None:

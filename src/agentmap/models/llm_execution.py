@@ -56,6 +56,12 @@ class LLMResponse:
     provider response (E05-F06). It is ``None`` when the response carried no
     tool calls; it is never an empty list (REQ-F-005).
 
+    ``provider_metadata`` carries allowlisted, opaque assistant-turn metadata
+    that a provider requires back on the next turn of a tool-calling loop
+    (for example Gemini's ``__gemini_function_call_thought_signatures__``).
+    It is ``None`` when no known round-trip keys are present and is omitted
+    from ``repr`` so opaque signatures are never printed or logged.
+
     ``text_status`` distinguishes an ordinary empty textual response
     (``"empty"``) from a successful response containing only non-text
     blocks (``"non_text"``). ``text`` remains a safe, user-visible string;
@@ -70,6 +76,7 @@ class LLMResponse:
     finish_reason: Optional[str] = None
     cost: Optional["LLMCostBreakdown"] = None
     tool_calls: Optional[List["LLMToolCall"]] = None
+    provider_metadata: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
 
 @dataclass
