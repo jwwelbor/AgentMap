@@ -227,7 +227,9 @@ def _chat_completion_response(
 def _read_call_log(log_dir: Path) -> list[dict[str, Any]]:
     files = sorted(log_dir.glob("llm-calls-*.jsonl"))
     assert len(files) == 1
-    return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    return [
+        json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()
+    ]
 
 
 @pytest.mark.asyncio

@@ -365,9 +365,7 @@ async def test_wrapped_sdk_exception_extracts_status_and_message_across_cause(
 
     fake_client = Mock()
     fake_client.ainvoke = AsyncMock(side_effect=wrapper)
-    service, logger = _make_service(
-        tmp_path, "google", "gemini-2.5-flash", fake_client
-    )
+    service, logger = _make_service(tmp_path, "google", "gemini-2.5-flash", fake_client)
 
     with pytest.raises(LLMResolvedCallError) as exc_info:
         await service.call_llm_async(

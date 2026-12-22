@@ -128,9 +128,7 @@ class StateSchemaFactory:
 
         # Create TypedDict with reducer-annotated system fields and optional Any user fields
         # Using total=False makes all fields optional (not required at initialization)
-        state_fields = {
-            name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names
-        }
+        state_fields = {name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names}
 
         # Create dynamic TypedDict class
         typed_dict_factory = cast(Callable[..., type], TypedDict)

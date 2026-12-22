@@ -27,7 +27,10 @@ from agentmap.services.llm.jev_classification_service import (
     JevClassificationService,
 )
 from agentmap.services.llm_attempt_file_logger import LLMAttemptFileLogger
-from agentmap.services.protocols import JevCapableAgent, JevClassificationServiceProtocol
+from agentmap.services.protocols import (
+    JevCapableAgent,
+    JevClassificationServiceProtocol,
+)
 from tests.fresh_suite.unit.services.llm.test_attempt_lifecycle import Ledger
 from tests.utils.mock_service_factory import MockServiceFactory
 
@@ -227,7 +230,9 @@ async def test_jev_cloudflare_workers_ai_classification_success(
     assert req.headers["authorization"] == "Bearer cf-test-secret-token"
     sent = json.loads(req.content)
     assert "model" not in sent
-    assert sent["questions"]["classification"]["criteria"]["yes"].startswith("The player")
+    assert sent["questions"]["classification"]["criteria"]["yes"].startswith(
+        "The player"
+    )
 
     assert result.chosen_answer == "yes"
     assert result.probabilities == {"yes": 0.85, "no": 0.15}
@@ -454,7 +459,11 @@ async def test_jev_evaluate_async_multi_question_choice_and_noul(
                     "route": {
                         "type": "choice",
                         "choice": "combat",
-                        "probabilities": {"simple": 0.1, "combat": 0.85, "complex": 0.05},
+                        "probabilities": {
+                            "simple": 0.1,
+                            "combat": 0.85,
+                            "complex": 0.05,
+                        },
                         "confidence": 0.82,
                     },
                     "needs_rule": {
@@ -530,7 +539,9 @@ async def test_jev_evaluate_async_refuses_bad_noul_and_missing_answer(
             },
         )
     )
-    with pytest.raises(LLMProviderError, match="missing answer for question 'needs_rule'"):
+    with pytest.raises(
+        LLMProviderError, match="missing answer for question 'needs_rule'"
+    ):
         await svc_missing.evaluate_async(
             {"needs_rule": JevQuestion(question_type="noul", instructions="Roll?")},
             context="ctx",
@@ -542,6 +553,7 @@ async def test_jev_evaluate_async_settles_cancelled_under_outer_wait_for(
     monkeypatch: pytest.MonkeyPatch,
 ):
     import asyncio
+
     from agentmap.models.jev_classification import JevQuestion
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
@@ -602,6 +614,7 @@ def test_jev_reuses_pooled_client_and_handles_timeout_and_new_loops(
     monkeypatch: pytest.MonkeyPatch,
 ):
     import asyncio
+
     from agentmap.models.jev_classification import JevQuestion
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
@@ -667,4 +680,3 @@ def test_jev_reuses_pooled_client_and_handles_timeout_and_new_loops(
         assert created_clients[1].is_closed is True
 
     asyncio.run(_run_on_second_loop())
-

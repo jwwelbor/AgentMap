@@ -7,9 +7,7 @@ from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.logging_service import LoggingService
 
 
-def _reduce_errors(
-    left: list[str] | None, right: list[str] | None
-) -> list[str]:
+def _reduce_errors(left: list[str] | None, right: list[str] | None) -> list[str]:
     """Concatenate parallel error lists without mutating inputs."""
     left_list = (
         list(left)
@@ -108,9 +106,7 @@ class StateSchemaBuilder:
         if not field_names:
             return dict
 
-        state_fields = {
-            name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names
-        }
+        state_fields = {name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names}
         typed_dict_factory: Any = TypedDict
         dynamic_schema = typed_dict_factory(
             f"{graph.name}State", state_fields, total=False

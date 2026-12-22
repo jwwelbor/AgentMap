@@ -214,7 +214,9 @@ def _responses_text_body() -> dict[str, Any]:
     }
 
 
-def _responses_incomplete_body(reason: str | None = "max_output_tokens") -> dict[str, Any]:
+def _responses_incomplete_body(
+    reason: str | None = "max_output_tokens",
+) -> dict[str, Any]:
     body: dict[str, Any] = {
         "id": "resp_inc_789",
         "object": "response",

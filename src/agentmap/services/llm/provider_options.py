@@ -160,9 +160,7 @@ def validate_provider_options(
     if options is None:
         return []
     if not isinstance(options, Mapping):
-        return [
-            f"{location}: options must be a mapping, got {type(options).__name__}"
-        ]
+        return [f"{location}: options must be a mapping, got {type(options).__name__}"]
     if not options:
         return []
     if not isinstance(provider, str) or not provider.strip():

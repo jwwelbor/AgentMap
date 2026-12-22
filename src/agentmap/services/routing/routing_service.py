@@ -475,9 +475,9 @@ class LLMRoutingService:
         activity = routing_context.activity
         activity_plan_keys: Set[Tuple[str, str, str]] = set()
         if activity:
-            plan_entries = ActivityRoutingTable(
-                self.routing_config, self._logger
-            ).plan(activity, str(complexity).lower())
+            plan_entries = ActivityRoutingTable(self.routing_config, self._logger).plan(
+                activity, str(complexity).lower()
+            )
             activity_plan_keys = {
                 (
                     canonicalize_provider(entry["provider"]),

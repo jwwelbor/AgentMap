@@ -30,7 +30,11 @@ from agentmap.services.routing.complexity_analyzer import PromptComplexityAnalyz
 from agentmap.services.routing.routing_service import LLMRoutingService
 from tests.unit.services.llm.test_governed_streaming_anthropic_http import (
     MESSAGES as STREAM_MESSAGES,
+)
+from tests.unit.services.llm.test_governed_streaming_anthropic_http import (
     MODEL as STREAM_MODEL,
+)
+from tests.unit.services.llm.test_governed_streaming_anthropic_http import (
     Host,
     LocalAnthropic,
     json_message,
@@ -112,9 +116,9 @@ def _make_routing_config_service(
     }
     models_config = Mock()
     models_config.get_fallback_model.return_value = "gpt-5-mini"
-    models_config.get_default_model.side_effect = (
-        lambda p: PROVIDER_CONFIGS.get(p, {}).get("model")
-    )
+    models_config.get_default_model.side_effect = lambda p: PROVIDER_CONFIGS.get(
+        p, {}
+    ).get("model")
     logging_service = MockServiceFactory.create_mock_logging_service()
     return LLMRoutingConfigService(app_config, logging_service, models_config)
 
@@ -145,16 +149,21 @@ def _make_llm_service(
 
     app_config = Mock()
     app_config.get_llm_resilience_config.return_value = {
-        "retry": {"max_attempts": 1, "backoff_base": 1.0, "backoff_max": 1.0, "jitter": False},
+        "retry": {
+            "max_attempts": 1,
+            "backoff_base": 1.0,
+            "backoff_max": 1.0,
+            "jitter": False,
+        },
         "circuit_breaker": {"failure_threshold": 5, "reset_timeout": 60},
     }
     app_config.get_llm_pricing_config.return_value = {}
     app_config.get_provider_config.side_effect = lambda p: dict(PROVIDER_CONFIGS[p])
 
     models_config = Mock()
-    models_config.get_default_model.side_effect = (
-        lambda p: PROVIDER_CONFIGS.get(p, {}).get("model")
-    )
+    models_config.get_default_model.side_effect = lambda p: PROVIDER_CONFIGS.get(
+        p, {}
+    ).get("model")
 
     features_registry = Mock()
     features_registry.is_provider_available.side_effect = (
@@ -784,7 +793,12 @@ def test_valid_options_and_provider_aliases_pass_config_load():
     }
     cfg = _make_routing_config_service(activities)
     assert "gm_aliases" in cfg.get_activities_config()
-    assert set(KNOWN_PROVIDER_OPTIONS) == {"anthropic", "openai", "google", "openrouter"}
+    assert set(KNOWN_PROVIDER_OPTIONS) == {
+        "anthropic",
+        "openai",
+        "google",
+        "openrouter",
+    }
 
 
 def test_client_factory_rejects_unknown_option_directly():
@@ -1031,9 +1045,7 @@ def test_universal_tool_choice_validation_exclusion_and_normalization():
     )
 
     for prov in ("anthropic", "openai", "openrouter", "google"):
-        assert (
-            validate_provider_options(prov, {"tool_choice": "required"}, prov) == []
-        )
+        assert validate_provider_options(prov, {"tool_choice": "required"}, prov) == []
         assert "tool_choice" not in build_provider_option_kwargs(
             prov, {"tool_choice": "required"}
         )

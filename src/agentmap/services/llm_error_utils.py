@@ -209,9 +209,7 @@ def classify_llm_error(
         )
     ):
         return _with_cause(
-            LLMConfigurationError(
-                f"Authentication failed for {provider}: {safe_msg}"
-            ),
+            LLMConfigurationError(f"Authentication failed for {provider}: {safe_msg}"),
             error,
         )
 

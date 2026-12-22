@@ -93,7 +93,6 @@ from agentmap.services.llm.governed_accounting import (
     governed_rates,
     invoke_accounted_attempt,
 )
-from agentmap.services.llm.usage_presence import parse_non_negative_decimal
 from agentmap.services.llm.governed_stream import GovernedStreamAttempt, open_attempts
 from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
@@ -120,6 +119,7 @@ from agentmap.services.llm.tool_call_extraction import (
     extract_tool_calls,
     normalize_response_content,
 )
+from agentmap.services.llm.usage_presence import parse_non_negative_decimal
 from agentmap.services.llm_attempt_file_logger import LLMAttemptFileLogger
 from agentmap.services.llm_batch_errors import (
     LLMBatchCancelNotSupportedError,
@@ -2111,8 +2111,8 @@ class LLMService:
             else "receipt_error" if raw_response else "provider_error"
         )
         cost = self._calculate_attempt_log_cost(usage, provider, model)
-        is_provider_exc = (
-            classification == "provider_error" and isinstance(error, Exception)
+        is_provider_exc = classification == "provider_error" and isinstance(
+            error, Exception
         )
         await logger.after_attempt(
             attempt_id,

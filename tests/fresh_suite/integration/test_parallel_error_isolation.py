@@ -90,7 +90,11 @@ def _write_test_config(tmp_path: Path) -> Path:
             {
                 "authentication": {"enabled": False},
                 "execution": {
-                    "tracking": {"enabled": True, "track_inputs": False, "track_outputs": False},
+                    "tracking": {
+                        "enabled": True,
+                        "track_inputs": False,
+                        "track_outputs": False,
+                    },
                     "success_policy": {"type": "all_nodes", "critical_nodes": []},
                 },
                 "paths": {
@@ -162,13 +166,24 @@ def _write_parallel_csv(tmp_path: Path) -> Path:
 def _make_sample_graph() -> Graph:
     start = Node(name="Start", agent_type="iso_start", output="start_out")
     start.add_edge("default", ["BranchA", "BranchB", "BranchC"])
-    branch_a = Node(name="BranchA", agent_type="iso_branch", inputs=["start_out"], output="out_a")
-    branch_b = Node(name="BranchB", agent_type="iso_branch", inputs=["start_out"], output="out_b")
-    branch_c = Node(name="BranchC", agent_type="iso_branch", inputs=["start_out"], output="out_c")
+    branch_a = Node(
+        name="BranchA", agent_type="iso_branch", inputs=["start_out"], output="out_a"
+    )
+    branch_b = Node(
+        name="BranchB", agent_type="iso_branch", inputs=["start_out"], output="out_b"
+    )
+    branch_c = Node(
+        name="BranchC", agent_type="iso_branch", inputs=["start_out"], output="out_c"
+    )
     branch_a.add_edge("default", "Join")
     branch_b.add_edge("default", "Join")
     branch_c.add_edge("default", "Join")
-    join = Node(name="Join", agent_type="iso_join", inputs=["out_a", "out_b", "out_c"], output="joined_out")
+    join = Node(
+        name="Join",
+        agent_type="iso_join",
+        inputs=["out_a", "out_b", "out_c"],
+        output="joined_out",
+    )
     return Graph(
         name="ParallelTest",
         entry_point="Start",
@@ -182,12 +197,19 @@ def _make_sample_graph() -> Graph:
     )
 
 
-@pytest.mark.parametrize("failure_modes", [
-    {"BranchA": "ok", "BranchB": "ok", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "ok", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "runtime_error"},
-])
+@pytest.mark.parametrize(
+    "failure_modes",
+    [
+        {"BranchA": "ok", "BranchB": "ok", "BranchC": "ok"},
+        {"BranchA": "runtime_error", "BranchB": "ok", "BranchC": "ok"},
+        {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "ok"},
+        {
+            "BranchA": "runtime_error",
+            "BranchB": "value_error",
+            "BranchC": "runtime_error",
+        },
+    ],
+)
 def test_sync_parallel_branch_outcome_isolation(
     tmp_path: Path, failure_modes: Dict[str, str]
 ) -> None:
@@ -200,7 +222,10 @@ def test_sync_parallel_branch_outcome_isolation(
     _FAIL_MODE_BY_NAME.update(failure_modes)
 
     bundle, _ = container.graph_bundle_service().get_or_create_bundle(
-        csv_path=csv_path, graph_name="ParallelTest", config_path=str(cfg_path), force_create=True
+        csv_path=csv_path,
+        graph_name="ParallelTest",
+        config_path=str(cfg_path),
+        force_create=True,
     )
     prior_errors = ["prior"]
     result = container.graph_runner_service().run(bundle, {"errors": prior_errors})
@@ -240,12 +265,19 @@ def test_sync_parallel_branch_outcome_isolation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_modes", [
-    {"BranchA": "ok", "BranchB": "ok", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "ok", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "ok"},
-    {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "runtime_error"},
-])
+@pytest.mark.parametrize(
+    "failure_modes",
+    [
+        {"BranchA": "ok", "BranchB": "ok", "BranchC": "ok"},
+        {"BranchA": "runtime_error", "BranchB": "ok", "BranchC": "ok"},
+        {"BranchA": "runtime_error", "BranchB": "value_error", "BranchC": "ok"},
+        {
+            "BranchA": "runtime_error",
+            "BranchB": "value_error",
+            "BranchC": "runtime_error",
+        },
+    ],
+)
 async def test_async_parallel_branch_outcome_isolation(
     tmp_path: Path, failure_modes: Dict[str, str]
 ) -> None:
@@ -310,10 +342,13 @@ async def test_async_parallel_branch_outcome_isolation(
         await shutdown_runtime()
 
 
-@pytest.mark.parametrize("ordering", [
-    {"BranchA": "policy_true", "BranchB": "policy_false", "BranchC": "policy_true"},
-    {"BranchA": "policy_false", "BranchB": "policy_true", "BranchC": "policy_true"},
-])
+@pytest.mark.parametrize(
+    "ordering",
+    [
+        {"BranchA": "policy_true", "BranchB": "policy_false", "BranchC": "policy_true"},
+        {"BranchA": "policy_false", "BranchB": "policy_true", "BranchC": "policy_true"},
+    ],
+)
 def test_competing_policy_success_and_factory_builder_parity(
     tmp_path: Path, ordering: Dict[str, str]
 ) -> None:
@@ -376,7 +411,10 @@ def test_zero_and_multi_output_failing_branches_no_index_error(tmp_path: Path) -
     _FAIL_MODE_BY_NAME.update({"ZeroOut": "runtime_error", "MultiOut": "value_error"})
 
     bundle, _ = container.graph_bundle_service().get_or_create_bundle(
-        csv_path=csv_path, graph_name="ZeroMulti", config_path=str(cfg_path), force_create=True
+        csv_path=csv_path,
+        graph_name="ZeroMulti",
+        config_path=str(cfg_path),
+        force_create=True,
     )
     result = container.graph_runner_service().run(bundle, {"errors": []})
     assert result.success is False
@@ -396,16 +434,13 @@ def test_all_lifecycle_and_policy_writer_keys_have_reducers(tmp_path: Path) -> N
         container.app_config_service(), container.logging_service()
     )
 
-    source = Path(AgentLifecycleMixin._handle_lifecycle_error.__code__.co_filename).read_text(
-        encoding="utf-8"
-    )
+    source = Path(
+        AgentLifecycleMixin._handle_lifecycle_error.__code__.co_filename
+    ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     emitted_keys: set[str] = {"__policy_success"}
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.FunctionDef)
-            and node.name == "_handle_lifecycle_error"
-        ):
+        if isinstance(node, ast.FunctionDef) and node.name == "_handle_lifecycle_error":
             for inner in ast.walk(node):
                 if isinstance(inner, ast.Dict):
                     for key in inner.keys:
@@ -413,7 +448,12 @@ def test_all_lifecycle_and_policy_writer_keys_have_reducers(tmp_path: Path) -> N
                             if key.value not in ("_branch_error", "success"):
                                 emitted_keys.add(key.value)
 
-    assert {"graph_success", "last_action_success", "errors", "__policy_success"} <= emitted_keys
+    assert {
+        "graph_success",
+        "last_action_success",
+        "errors",
+        "__policy_success",
+    } <= emitted_keys
     for schema in (
         builder.create_dynamic_state_schema(graph),
         factory.create_dynamic_state_schema(graph),

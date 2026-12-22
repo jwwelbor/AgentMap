@@ -110,9 +110,7 @@ def _scrub_secret(message: str, secret: str) -> str:
     return redact_provider_error_message(cleaned)
 
 
-def _extract_error_detail(
-    raw_bytes: bytes, status_code: int, secret: str
-) -> str:
+def _extract_error_detail(raw_bytes: bytes, status_code: int, secret: str) -> str:
     """Extract a concise, redacted diagnostic from an HTTP error payload."""
     detail = ""
     try:
@@ -183,7 +181,9 @@ def _unwrap_payload(
     if backend == "cloudflare":
         if body.get("success") is False:
             errors = body.get("errors")
-            detail = str(errors[0]) if isinstance(errors, list) and errors else "failure"
+            detail = (
+                str(errors[0]) if isinstance(errors, list) and errors else "failure"
+            )
             return {}, _scrub_secret(detail, secret)
         inner = body.get("result")
         if not isinstance(inner, Mapping):
@@ -385,7 +385,9 @@ class JevClassificationService:
         cfg = self._get_jev_config()
         requested = (backend or cfg.get("backend") or "").strip().lower()
 
-        ts_key = str(cfg.get("api_key") or os.environ.get("TYPESAFE_API_KEY") or "").strip()
+        ts_key = str(
+            cfg.get("api_key") or os.environ.get("TYPESAFE_API_KEY") or ""
+        ).strip()
         cf_token = str(
             cfg.get("cloudflare_api_token")
             or os.environ.get("CLOUDFLARE_API_TOKEN")
@@ -562,9 +564,7 @@ class JevClassificationService:
             )
 
         except asyncio.CancelledError as error:
-            redacted = _scrub_secret(
-                str(error) or "request cancelled", endpoint.token
-            )
+            redacted = _scrub_secret(str(error) or "request cancelled", endpoint.token)
             await asyncio.shield(
                 self._settle_failure(
                     lifecycle,
