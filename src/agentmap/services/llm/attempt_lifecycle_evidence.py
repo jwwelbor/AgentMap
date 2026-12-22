@@ -14,7 +14,11 @@ from agentmap.models.llm_attempt import LLMAttemptOutcome
 from agentmap.models.llm_cost import LLMCostBreakdown
 from agentmap.models.llm_execution import LLMResponse, LLMUsage
 from agentmap.services.llm.response_observer import ResponseCollector
-from agentmap.services.llm_error_utils import classify_llm_error
+from agentmap.services.llm_error_utils import (
+    classify_llm_error,
+    extract_provider_error_message,
+    extract_provider_http_status,
+)
 from agentmap.services.protocols.service_protocols import LLMAttemptLifecycleProtocol
 
 
@@ -134,11 +138,23 @@ def terminal_outcome(
         and (failure is None or isinstance(failure, Exception))
     ):
         classification, error_type = "capture_error", "ResponseCaptureFailure"
+    evidence = collector.evidence
+    error_message = outcome.error_message
+    if isinstance(failure, Exception) and classification in {
+        "provider_error",
+        "timeout",
+    }:
+        if evidence.http_status is None:
+            status = extract_provider_http_status(failure)
+            if status is not None:
+                evidence = replace(evidence, http_status=status)
+        error_message = extract_provider_error_message(failure)
     return replace(
         outcome,
         classification=classification,
         error_type=error_type,
-        response_evidence=collector.evidence,
+        error_message=error_message,
+        response_evidence=evidence,
         cleanup_failed=collector.cleanup_failed,
     )
 

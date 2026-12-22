@@ -14,6 +14,7 @@ from agentmap.services.protocols.service_protocols import (
     EmbeddingServiceProtocol,
     GraphBundleServiceProtocol,
     GraphRunnerServiceProtocol,
+    JevClassificationServiceProtocol,
     LLMServiceProtocol,
     MessagingServiceProtocol,
     PromptManagerServiceProtocol,
@@ -59,6 +60,17 @@ class LLMCapableAgent(Protocol):
 
     def configure_llm_service(self, llm_service: LLMServiceProtocol) -> None:
         """Configure LLM service for this agent."""
+        ...
+
+
+@runtime_checkable
+class JevCapableAgent(Protocol):
+    """Protocol for agents that use Jev structured classification."""
+
+    def configure_jev_classification_service(
+        self, jev_classification_service: JevClassificationServiceProtocol
+    ) -> None:
+        """Configure Jev classification service for this agent."""
         ...
 
 

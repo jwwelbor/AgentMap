@@ -8,7 +8,8 @@ Handles multi-tier fallback logic when LLM calls fail, including:
 - Tier 4: Error with full context
 """
 
-from typing import Any, Awaitable, Callable, List, Optional, Sequence
+import copy
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from agentmap.exceptions import LLMServiceError
 from agentmap.models.llm_execution import LLMMessage, LLMResponse
@@ -217,6 +218,70 @@ class LLMFallbackHandler(LLMFallbackAsyncLadderMixin):
                 plan.append((provider, model))
         return plan
 
+    @staticmethod
+    def _apply_fallback_entry_config(
+        base_config: Dict[str, Any], entry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Build an isolated provider config for one fallback entry."""
+        config = dict(base_config)
+        config["model"] = entry["model"]
+        config.pop("options", None)
+        if "max_tokens" in entry:
+            if entry["max_tokens"] == 0:
+                config.pop("max_tokens", None)
+            elif entry["max_tokens"] is not None:
+                config["max_tokens"] = entry["max_tokens"]
+        if entry.get("options"):
+            config["options"] = copy.deepcopy(entry["options"])
+        return config
+
+    def _build_fallback_entries(
+        self,
+        original_provider: str,
+        original_model: str,
+        eligible_providers: Optional[Sequence[str]] = None,
+        fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Combine activity fallback targets (with their own options) and matrix tiers."""
+        tier_plan = self._build_tier_plan(
+            original_provider, original_model, eligible_providers
+        )
+        entries: List[Dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        eligible_set = (
+            {canonicalize_provider(p) for p in eligible_providers}
+            if eligible_providers is not None
+            else None
+        )
+        if fallback_candidates:
+            for candidate in fallback_candidates:
+                raw_provider = candidate.get("provider")
+                model = candidate.get("model")
+                if not raw_provider or not model:
+                    continue
+                provider = canonicalize_provider(raw_provider)
+                if eligible_set is not None and provider not in eligible_set:
+                    continue
+                if (
+                    self.features_registry
+                    and not self.features_registry.is_provider_available(
+                        "llm", provider
+                    )
+                ):
+                    continue
+                entry: Dict[str, Any] = {"provider": provider, "model": model}
+                if "max_tokens" in candidate:
+                    entry["max_tokens"] = candidate["max_tokens"]
+                if candidate.get("options"):
+                    entry["options"] = copy.deepcopy(candidate["options"])
+                entries.append(entry)
+                seen_pairs.add((provider, model))
+        for fallback_provider, fallback_model in tier_plan:
+            if (fallback_provider, fallback_model) in seen_pairs:
+                continue
+            entries.append({"provider": fallback_provider, "model": fallback_model})
+        return entries
+
     def try_with_fallback(
         self,
         original_provider: str,
@@ -228,6 +293,7 @@ class LLMFallbackHandler(LLMFallbackAsyncLadderMixin):
         convert_messages_fn: Any,
         *,
         eligible_providers: Optional[Sequence[str]] = None,
+        fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> str:
         """
@@ -265,19 +331,24 @@ class LLMFallbackHandler(LLMFallbackAsyncLadderMixin):
             LLMMessageService.strip_cache_control(messages)
         )
 
-        # Use shared tier plan — keeps sync/async ladders in sync (DRY).
-        for fallback_provider, fallback_model in self._build_tier_plan(
-            original_provider, original_model, eligible_providers
+        # Use shared fallback plan — keeps sync/async ladders in sync (DRY).
+        for entry in self._build_fallback_entries(
+            original_provider,
+            original_model,
+            eligible_providers,
+            fallback_candidates,
         ):
+            fallback_provider = entry["provider"]
+            fallback_model = entry["model"]
             try:
                 self._logger.warning(
                     f"Fallback tier: trying '{fallback_provider}:{fallback_model}'"
                 )
                 attempted_fallbacks.append(f"{fallback_provider}:{fallback_model}")
 
-                config = get_provider_config_fn(fallback_provider)
-                config = dict(config)  # defensive copy — avoid mutating shared config
-                config["model"] = fallback_model
+                config = self._apply_fallback_entry_config(
+                    get_provider_config_fn(fallback_provider), entry
+                )
                 client = get_or_create_client_fn(fallback_provider, config)
                 result = self._invoke_client(
                     client, langchain_msgs, fallback_provider, fallback_model

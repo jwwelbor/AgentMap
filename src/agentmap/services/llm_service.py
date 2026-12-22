@@ -8,6 +8,7 @@ and resilience (retry with backoff + circuit breaker).
 
 import asyncio
 import base64
+import copy
 import math
 import mimetypes
 import random
@@ -39,7 +40,11 @@ from agentmap.exceptions import (
     LLMServiceError,
     LLMTimeoutError,
 )
-from agentmap.models.llm_attempt import LLMAttemptDescription, LLMAttemptOutcome
+from agentmap.models.llm_attempt import (
+    LLMAttemptDescription,
+    LLMAttemptOutcome,
+    LLMResponseEvidence,
+)
 from agentmap.models.llm_batch import (
     LLMBatchHandle,
     LLMBatchResult,
@@ -88,9 +93,14 @@ from agentmap.services.llm.governed_accounting import (
     governed_rates,
     invoke_accounted_attempt,
 )
+from agentmap.services.llm.governed_stream import GovernedStreamAttempt, open_attempts
 from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
     invoke_provider_async,
+)
+from agentmap.services.llm.provider_options import (
+    build_native_stream_params,
+    normalize_tool_choice,
 )
 from agentmap.services.llm.response_observer import observe_successful_receipt
 from agentmap.services.llm.stream_lifecycle import (
@@ -105,9 +115,11 @@ from agentmap.services.llm.telemetry_lifecycle import (
     close_span_preserving_primary,
 )
 from agentmap.services.llm.tool_call_extraction import (
+    extract_provider_metadata,
     extract_tool_calls,
     normalize_response_content,
 )
+from agentmap.services.llm.usage_presence import parse_non_negative_decimal
 from agentmap.services.llm_attempt_file_logger import LLMAttemptFileLogger
 from agentmap.services.llm_batch_errors import (
     LLMBatchCancelNotSupportedError,
@@ -120,6 +132,8 @@ from agentmap.services.llm_client_factory import LLMClientFactory
 from agentmap.services.llm_error_utils import (
     _sanitize_error_message,
     classify_llm_error,
+    extract_provider_error_message,
+    extract_provider_http_status,
     is_retryable,
 )
 from agentmap.services.llm_fallback_handler import LLMFallbackHandler
@@ -912,6 +926,12 @@ class LLMService:
         )
         self._record_routing_attributes(decision)
         self._apply_routed_max_tokens(routing_context, decision.max_tokens, kwargs)
+        decision_options = getattr(decision, "options", None)
+        if isinstance(decision_options, Mapping) and decision_options:
+            kwargs["options"] = copy.deepcopy(dict(decision_options))
+        decision_fallbacks = getattr(decision, "fallback_candidates", None)
+        if isinstance(decision_fallbacks, list) and decision_fallbacks:
+            kwargs["fallback_candidates"] = copy.deepcopy(decision_fallbacks)
         return decision.provider, decision.model, eligible_providers
 
     def _recover_routed_call(
@@ -1013,6 +1033,8 @@ class LLMService:
         config: Dict[str, Any] = {}
         original_messages = messages
         single_dispatch = isinstance(self._attempt_lifecycle, LLMAttemptFileLogger)
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
         try:
             # Extract cache_system_prompt before forwarding kwargs to the provider.
             # This must happen before validation so the flag triggers the support check.
@@ -1031,9 +1053,9 @@ class LLMService:
             # Get provider configuration
             config = self._provider_utils.get_provider_config(provider)
 
-            # Override model, temperature, and max_tokens if provided
+            # Override model, temperature, max_tokens, and options if provided
             max_tokens = kwargs.pop("max_tokens", None)
-            if model or temperature is not None or max_tokens is not None:
+            if model or temperature is not None or max_tokens is not None or options:
                 config = config.copy()
                 if model:
                     config["model"] = model
@@ -1044,6 +1066,8 @@ class LLMService:
                     config.pop("max_tokens", None)
                 elif max_tokens is not None:
                     config["max_tokens"] = max_tokens
+                if options:
+                    config["options"] = copy.deepcopy(options)
 
             # Get or create LangChain client
             client = self._client_factory.get_or_create_client(
@@ -1080,6 +1104,9 @@ class LLMService:
             if self.features_registry and self.routing_config:
                 try:
                     current_model = model or config.get("model", "unknown")
+                    fallback_kwargs = dict(kwargs)
+                    if fallback_candidates:
+                        fallback_kwargs["fallback_candidates"] = fallback_candidates
                     return self._fallback_handler.try_with_fallback(
                         provider,
                         current_model,
@@ -1095,7 +1122,7 @@ class LLMService:
                         ),
                         self._message_utils.convert_messages_to_langchain,
                         eligible_providers=eligible_providers,
-                        **kwargs,
+                        **fallback_kwargs,
                     )
                 except LLMServiceError:
                     # Fallback exhausted, raise original typed error
@@ -1130,15 +1157,16 @@ class LLMService:
         model: Optional[str],
         temperature: Optional[float],
         max_tokens: Optional[int],
+        options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Resolve the provider config, applying model/temperature/max_tokens.
+        """Resolve the provider config, applying model/temperature/max_tokens/options.
 
         Extracted from ``_call_llm_async_direct`` (NFR-F-006). Mirrors the
         equivalent override-merge step of the sync path (``_call_llm_direct``)
         for NFR-F-002 parity.
         """
         config = self._provider_utils.get_provider_config(provider)
-        if model or temperature is not None or max_tokens is not None:
+        if model or temperature is not None or max_tokens is not None or options:
             config = config.copy()
             if model:
                 config["model"] = model
@@ -1148,6 +1176,8 @@ class LLMService:
                 config.pop("max_tokens", None)
             elif max_tokens is not None:
                 config["max_tokens"] = max_tokens
+            if options:
+                config["options"] = copy.deepcopy(options)
         return config
 
     def _bind_tools_if_present(
@@ -1155,6 +1185,7 @@ class LLMService:
         client: Any,
         tools: Optional[List[Dict[str, Any]]],
         provider: str,
+        tool_choice: Any = None,
     ) -> Any:
         """Bind REQ-F-006 tool definitions to a call-local client instance.
 
@@ -1173,6 +1204,9 @@ class LLMService:
                 f"Provider '{provider}' does not support tool calling: "
                 "resolved client exposes no bind_tools() method."
             )
+        if tool_choice is not None:
+            normalized = normalize_tool_choice(provider, tool_choice)
+            return bind_tools_fn(tools, tool_choice=normalized)
         return bind_tools_fn(tools)
 
     async def _bind_and_invoke_direct(
@@ -1184,6 +1218,7 @@ class LLMService:
         cache_system_prompt: bool,
         tools: Optional[List[Dict[str, Any]]],
         max_output_tokens: Optional[int],
+        tool_choice: Any = None,
     ) -> LLMResponse:
         """Bind tools, inject cache metadata, convert, and invoke with resilience.
 
@@ -1194,7 +1229,9 @@ class LLMService:
         real configured bound (REQ-F-003 Component Change 8) -- fallback
         tiers stay ``None``, see the ``__init__`` note.
         """
-        client = self._bind_tools_if_present(client, tools, provider)
+        client = self._bind_tools_if_present(
+            client, tools, provider, tool_choice=tool_choice
+        )
         messages = self._message_utils.inject_cache_metadata(
             messages, provider, cache_system_prompt
         )
@@ -1314,6 +1351,8 @@ class LLMService:
         # REQ-F-006: declared before try so except can safely check it even
         # if an exception precedes kwargs.pop("tools").
         tools: Optional[List[Dict[str, Any]]] = None
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
         try:
             cache_system_prompt: bool = kwargs.pop("cache_system_prompt", False)
             tools = kwargs.pop("tools", None)
@@ -1326,7 +1365,9 @@ class LLMService:
                 cache_system_prompt=cache_system_prompt,
             )
             max_tokens = kwargs.pop("max_tokens", None)
-            config = self._resolve_config(provider, model, temperature, max_tokens)
+            config = self._resolve_config(
+                provider, model, temperature, max_tokens, options=options
+            )
             current_model = config.get("model", "unknown")
             client = await self._get_async_client(provider, config)
             return await self._bind_and_invoke_direct(
@@ -1337,6 +1378,7 @@ class LLMService:
                 cache_system_prompt,
                 tools,
                 config.get("max_tokens"),
+                tool_choice=(config.get("options") or {}).get("tool_choice"),
             )
         except LLMResolvedCallError:
             raise  # Already wrapped by the fallback handler — tier identity intact.
@@ -1345,6 +1387,9 @@ class LLMService:
             # propagate unconditionally; call_llm_async unwraps at the top.
             raise
         except Exception as e:
+            fallback_kwargs = dict(kwargs)
+            if fallback_candidates:
+                fallback_kwargs["fallback_candidates"] = fallback_candidates
             return await self._handle_direct_call_exception(
                 e,
                 provider,
@@ -1352,7 +1397,7 @@ class LLMService:
                 tools,
                 original_messages,
                 eligible_providers=eligible_providers,
-                **kwargs,
+                **fallback_kwargs,
             )
 
     def _invoke_with_resilience(
@@ -1459,12 +1504,25 @@ class LLMService:
             response_datetime = datetime.now(timezone.utc)
         except BaseException as error:
             if attempt_id is not None and logger is not None:
+                is_provider_exc = isinstance(error, Exception)
                 logger.after_attempt_sync(
                     attempt_id,
                     LLMAttemptOutcome(
                         classification="provider_error",
                         error_type=type(error).__name__,
+                        error_message=(
+                            extract_provider_error_message(error)
+                            if is_provider_exc
+                            else None
+                        ),
                         response_datetime=self._provider_error_response_datetime(error),
+                        response_evidence=LLMResponseEvidence(
+                            http_status=(
+                                extract_provider_http_status(error)
+                                if is_provider_exc
+                                else None
+                            )
+                        ),
                     ),
                 )
             raise
@@ -1520,6 +1578,9 @@ class LLMService:
                     classification="text" if result else "empty",
                     usage=usage,
                     **self._attempt_log_cost_fields(cost),
+                    provider_reported_cost=self._extract_provider_reported_cost(
+                        response, provider
+                    ),
                     response_datetime=response_datetime,
                 ),
             )
@@ -1984,7 +2045,7 @@ class LLMService:
             )
             raise
         await self._settle_file_logged_async_success(
-            logger, attempt_id, result, response_datetime, provider, model
+            logger, attempt_id, result, raw_response, response_datetime, provider, model
         )
         return result
 
@@ -2050,6 +2111,9 @@ class LLMService:
             else "receipt_error" if raw_response else "provider_error"
         )
         cost = self._calculate_attempt_log_cost(usage, provider, model)
+        is_provider_exc = classification == "provider_error" and isinstance(
+            error, Exception
+        )
         await logger.after_attempt(
             attempt_id,
             LLMAttemptOutcome(
@@ -2057,10 +2121,18 @@ class LLMService:
                 usage=usage,
                 **self._attempt_log_cost_fields(cost),
                 error_type=type(error).__name__,
+                error_message=(
+                    extract_provider_error_message(error) if is_provider_exc else None
+                ),
                 response_datetime=(
                     response_datetime[0]
                     if response_datetime
                     else self._provider_error_response_datetime(error)
+                ),
+                response_evidence=LLMResponseEvidence(
+                    http_status=(
+                        extract_provider_http_status(error) if is_provider_exc else None
+                    )
                 ),
             ),
         )
@@ -2070,17 +2142,24 @@ class LLMService:
         logger: LLMAttemptLifecycleProtocol,
         attempt_id: str,
         result: LLMResponse,
+        raw_response: List[Any],
         response_datetime: List[datetime],
         provider: str,
         model: str,
     ) -> None:
         cost = self._calculate_attempt_log_cost(result.usage, provider, model)
+        reported_cost = (
+            self._extract_provider_reported_cost(raw_response[0], provider)
+            if raw_response
+            else None
+        )
         await logger.after_attempt(
             attempt_id,
             LLMAttemptOutcome(
                 classification=result.text_status,
                 usage=result.usage,
                 **self._attempt_log_cost_fields(cost),
+                provider_reported_cost=reported_cost,
                 response_datetime=response_datetime[0] if response_datetime else None,
             ),
         )
@@ -2097,13 +2176,11 @@ class LLMService:
     ) -> LLMResponse:
         """Record a successful raw response and construct its safe receipt."""
         text, text_status = normalize_response_content(response)
-
         was_open = self._circuit_breaker.is_open(provider, model)
         self._circuit_breaker.record_success(provider, model)
         self._record_circuit_breaker_metric_on_close(was_open, provider, model)
         self._record_duration_metric(duration, provider, model)
         self._record_llm_response_attributes(response, provider, model)
-
         resp_meta = getattr(response, "response_metadata", None)
         req_id = (
             self._extract_provider_request_id(resp_meta, provider)
@@ -2134,6 +2211,7 @@ class LLMService:
             cost=cost,
             tool_calls=extract_tool_calls(response),
             text_status=text_status,
+            provider_metadata=extract_provider_metadata(response),
         )
 
     def _observe_successful_receipt(self, *receipt: Any) -> None:
@@ -2292,11 +2370,29 @@ class LLMService:
             # first_chunk_delivered is per-attempt — reset at the top of each retry
             first_chunk_delivered = False
             configured_lifecycle = getattr(self, "_attempt_lifecycle", None)
+            governed_lifecycle = _attempt_lifecycle.get()
             attempt_logger: Optional[LLMAttemptFileLogger] = (
                 configured_lifecycle
                 if isinstance(configured_lifecycle, LLMAttemptFileLogger)
+                and governed_lifecycle is None
                 else None
             )
+            governed_attempt: Optional[GovernedStreamAttempt] = None
+            if governed_lifecycle is not None:
+                # Admission sits outside the retry try: a refusal ends the
+                # call, and nothing has been sent.
+                governed_attempt = await GovernedStreamAttempt.admit(
+                    governed_lifecycle,
+                    self._cost_calculator,
+                    provider,
+                    model,
+                    "primary",
+                    attempt,
+                    params.get("max_tokens"),
+                )
+                tracker = open_attempts.get()
+                if tracker is not None:
+                    tracker.add(governed_attempt)
             attempt_id = None
             if attempt_logger is not None:
                 attempt_id = await attempt_logger.before_attempt(
@@ -2326,6 +2422,8 @@ class LLMService:
                     client=streaming_client,
                     credentials=credentials,
                 ).__aiter__()
+                if governed_attempt is not None:
+                    governed_attempt.own_source(stream_iter)
                 while True:
                     # Each `__anext__()` gets its own fresh timeout window --
                     # NOT wrapped around `yield`, so time the caller spends
@@ -2343,6 +2441,17 @@ class LLMService:
                             "(idle timeout)"
                         ) from e
 
+                    if (
+                        governed_attempt is not None
+                        and chunk.is_final
+                        and chunk.stream_complete is False
+                    ):
+                        # The terminal chunk has not reached the caller, so a
+                        # cut-short stream can still retry if no text did.
+                        governed_attempt.observe(chunk)
+                        raise LLMProviderError(
+                            "provider stream ended before its end-of-message marker"
+                        )
                     # Cut point: once the first chunk is yielded, errors are terminal
                     first_chunk_delivered = True
                     if chunk.text_delta:
@@ -2351,8 +2460,15 @@ class LLMService:
                         stream_usage = chunk.usage
                         final_chunk_delivered = True
                         response_datetime = datetime.now(timezone.utc)
+                    if governed_attempt is not None:
+                        governed_attempt.observe(chunk)
+                        if chunk.is_final:
+                            # Settled before the caller can see the end.
+                            await self._settle_governed_stream_success(governed_attempt)
                     yield chunk
 
+                if governed_attempt is not None:
+                    await self._settle_governed_stream_success(governed_attempt)
                 # Clean completion
                 if attempt_id is not None and attempt_logger is not None:
                     cost = self._calculate_attempt_log_cost(
@@ -2377,6 +2493,12 @@ class LLMService:
                 return
 
             except BaseException as e:
+                if isinstance(e, AttemptLifecycleRefusal):
+                    raise
+                if governed_attempt is not None:
+                    settled_failure = await governed_attempt.settle(e)
+                    if isinstance(settled_failure, Exception):
+                        e = settled_failure
                 if attempt_id is not None and attempt_logger is not None:
                     if final_chunk_delivered:
                         cost = self._calculate_attempt_log_cost(
@@ -2395,19 +2517,32 @@ class LLMService:
                             ),
                         )
                     else:
+                        is_provider_exc = isinstance(e, Exception)
                         await attempt_logger.after_attempt(
                             attempt_id,
                             LLMAttemptOutcome(
                                 classification=(
                                     "cancelled"
-                                    if not isinstance(e, Exception)
+                                    if not is_provider_exc
                                     else "provider_error"
                                 ),
                                 error_type=type(e).__name__,
+                                error_message=(
+                                    extract_provider_error_message(e)
+                                    if is_provider_exc
+                                    else None
+                                ),
                                 response_datetime=(
                                     datetime.now(timezone.utc)
                                     if first_chunk_delivered
                                     else self._provider_error_response_datetime(e)
+                                ),
+                                response_evidence=LLMResponseEvidence(
+                                    http_status=(
+                                        extract_provider_http_status(e)
+                                        if is_provider_exc
+                                        else None
+                                    )
                                 ),
                             ),
                         )
@@ -2420,6 +2555,8 @@ class LLMService:
                     # must not trigger fallback eligibility tracking).
                     self._circuit_breaker.record_failure(provider, model)
                     self._record_error_metric(e, provider, model)
+                    if governed_attempt is not None:
+                        raise e
                     raise
 
                 # Pre-first-chunk error: classify and decide retry vs immediate fail
@@ -2452,6 +2589,13 @@ class LLMService:
         self._record_error_metric(last_error, provider, model)
         self._record_circuit_breaker_metric_on_open(provider, model)
         raise last_error  # type: ignore[misc]
+
+    @staticmethod
+    async def _settle_governed_stream_success(attempt: GovernedStreamAttempt) -> None:
+        """Settle a finished stream; a finalizer failure is the attempt's failure."""
+        failure = await attempt.settle(None)
+        if failure is not None:
+            raise failure
 
     async def _invoke_provider_async(
         self, client: Any, langchain_messages: List[Any]
@@ -3811,9 +3955,12 @@ class LLMService:
         """Extract the provider's normalized stop/finish reason, if any.
 
         Reads ``response.response_metadata`` and returns the first of
-        ``stop_reason`` (Anthropic) or ``finish_reason`` (OpenAI / Google)
-        that is present. Returns ``None`` when metadata is absent or carries
-        no recognized key. Used by callers for truncation detection.
+        ``stop_reason`` (Anthropic) or ``finish_reason`` (OpenAI Chat
+        Completions / Google) that is present. For OpenAI Responses API
+        replies, maps ``status == "incomplete"`` to
+        ``incomplete_details.reason`` (or ``"incomplete"``), and maps
+        ``"failed"`` / ``"cancelled"`` similarly while leaving ``"completed"``
+        as normal (``None``).
         """
         resp_meta = getattr(response, "response_metadata", None)
         if not isinstance(resp_meta, dict):
@@ -3821,7 +3968,14 @@ class LLMService:
         value = resp_meta.get("stop_reason")
         if value is None:
             value = resp_meta.get("finish_reason")
-        return str(value) if value is not None else None
+        if value is not None:
+            return str(value)
+        status = resp_meta.get("status")
+        if status in {"incomplete", "failed", "cancelled"}:
+            details = resp_meta.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, Mapping) else None
+            return str(reason) if reason else str(status)
+        return None
 
     def get_available_providers(self) -> List[str]:
         """
@@ -3979,11 +4133,15 @@ class LLMService:
             # Anthropic puts message ID directly in metadata
             return _metadata_string(response_metadata, "id")
 
-        if provider == "openai":
-            # OpenAI puts request ID in response headers
+        if provider in {"openai", "openrouter"}:
+            # OpenAI / OpenRouter put request ID in response headers; fall back to
+            # response_metadata["id"] (e.g. "resp_..." or "gen-...") when absent.
             headers = response_metadata.get("headers", {})
             if isinstance(headers, Mapping):
-                return _metadata_string(headers, "x-request-id")
+                request_id = _metadata_string(headers, "x-request-id")
+                if request_id:
+                    return request_id
+            return _metadata_string(response_metadata, "id")
 
         if provider == "google":
             return _metadata_string(response_metadata, "request_id")
@@ -3995,6 +4153,21 @@ class LLMService:
                 return value
 
         return None
+
+    @staticmethod
+    def _extract_provider_reported_cost(
+        response: Any, provider: str
+    ) -> Optional[Decimal]:
+        """Extract provider-reported cost from response metadata (OpenRouter)."""
+        if provider != "openrouter":
+            return None
+        resp_meta = getattr(response, "response_metadata", None)
+        if not isinstance(resp_meta, Mapping):
+            return None
+        token_usage = resp_meta.get("token_usage")
+        if not isinstance(token_usage, Mapping):
+            return None
+        return parse_non_negative_decimal(token_usage.get("cost"))
 
     def _record_llm_response_attributes(
         self, response: Any, provider: str, model: str = "unknown"
@@ -4234,34 +4407,91 @@ class LLMService:
         temperature: Optional[float] = None,
         routing_context: Optional[Dict[str, Any]] = None,
         cache_system_prompt: bool = False,
+        *,
+        attempt_lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
         **kwargs: Any,
     ) -> AsyncIterator[LLMStreamChunk]:
         """Stream text and a terminal result with invocation-scoped logging.
 
-        Unwrap budget refusals here so internal marker types do not escape to
-        stream callers.
+        With ``attempt_lifecycle``, every physical attempt is admitted before
+        its request is sent and settled exactly once, however the stream ends
+        (see ``GovernedStreamAttempt``). Unwrap budget and lifecycle refusals
+        here so internal marker types do not escape to stream callers.
         """
-        configured_lifecycle = getattr(self, "_attempt_lifecycle", None)
-        configured_logger = (
-            configured_lifecycle
-            if isinstance(configured_lifecycle, LLMAttemptFileLogger)
-            else None
+        args = (
+            messages,
+            provider,
+            model,
+            temperature,
+            routing_context,
+            cache_system_prompt,
+            kwargs,
         )
-        logger_token = _file_attempt_logger.set(configured_logger)
+        configured = getattr(self, "_attempt_lifecycle", None)
+        logger = configured if isinstance(configured, LLMAttemptFileLogger) else None
+        host = None if logger is not None else configured
+        lifecycle = compose_attempt_lifecycles(attempt_lifecycle, host)
+        if attempt_lifecycle is not None and logger is not None:
+            lifecycle = compose_attempt_lifecycles(lifecycle, logger)
+        if lifecycle is not None:
+            governed = self._governed_stream(lifecycle, args)
+            try:
+                async for chunk in governed:
+                    yield chunk
+            finally:
+                await governed.aclose()
+            return
+        logger_token = _file_attempt_logger.set(logger)
         try:
-            async for chunk in isolated_llm_stream(
-                lambda: create_llm_stream_async(
-                    (messages, provider, model, temperature, routing_context),
-                    cache_system_prompt,
-                    kwargs,
-                    self._call_llm_stream_async_with_telemetry,
-                    self._call_llm_stream_async_core,
-                    self._telemetry_service is not None,
-                )
-            ):
+            async for chunk in self._isolated_stream(args):
                 yield chunk
         finally:
             _file_attempt_logger.reset(logger_token)
+
+    async def _governed_stream(
+        self,
+        lifecycle: Optional[LLMAttemptLifecycleProtocol],
+        args: Tuple[Any, ...],
+    ) -> AsyncGenerator[LLMStreamChunk, None]:
+        """Hold the invocation lease and settle before it is released."""
+        lease = self._client_factory.begin_governed_invocation()
+        governed = self._isolated_stream(args, lifecycle, lease)
+        try:
+            async for chunk in governed:
+                yield chunk
+        finally:
+            try:
+                await governed.aclose()
+            finally:
+                lease.release()
+
+    def _isolated_stream(
+        self,
+        args: Tuple[Any, ...],
+        lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
+        lease: Any = None,
+    ) -> Any:
+        (
+            messages,
+            provider,
+            model,
+            temperature,
+            routing_context,
+            cache_system_prompt,
+            kwargs,
+        ) = args
+        return isolated_llm_stream(
+            lambda: create_llm_stream_async(
+                (messages, provider, model, temperature, routing_context),
+                cache_system_prompt,
+                kwargs,
+                self._call_llm_stream_async_with_telemetry,
+                self._call_llm_stream_async_core,
+                self._telemetry_service is not None,
+            ),
+            lifecycle,
+            lease,
+        )
 
     async def _close_async_stream_preserving_primary(
         self, stream: Any, primary_error: Optional[BaseException]
@@ -4540,9 +4770,12 @@ class LLMService:
         """
         original_messages = messages
 
-        # Pop cache_system_prompt BEFORE forwarding kwargs to the provider/validator.
+        # Pop cache_system_prompt, options, and fallback_candidates BEFORE
+        # forwarding kwargs to the provider/validator.
         # Mirrors _call_llm_async_direct :1073.
         cache_system_prompt: bool = kwargs.pop("cache_system_prompt", False)
+        options = kwargs.pop("options", None)
+        fallback_candidates = kwargs.pop("fallback_candidates", None)
 
         # Normalize provider then apply the unsupported-mode gate (T-E06-F03-003).
         # Gate fires AFTER normalize_provider and BEFORE get_or_create_client /
@@ -4560,7 +4793,7 @@ class LLMService:
         config = self._provider_utils.get_provider_config(provider)
 
         max_tokens = kwargs.pop("max_tokens", None)
-        if model or temperature is not None or max_tokens is not None:
+        if model or temperature is not None or max_tokens is not None or options:
             config = config.copy()
             if model:
                 config["model"] = model
@@ -4570,16 +4803,25 @@ class LLMService:
                 config.pop("max_tokens", None)
             elif max_tokens is not None:
                 config["max_tokens"] = max_tokens
+            if options:
+                config["options"] = copy.deepcopy(options)
 
         current_model = config.get("model", "unknown")
 
-        # Build the params dict: everything from config except api_key
-        # (credentials are forwarded separately so the seam can build its own SDK
-        # client when needed — REQ-NF-004, AC-13).
-        params: Dict[str, Any] = {k: v for k, v in config.items() if k != "api_key"}
+        # Build the params dict: everything from config except api_key and
+        # internal options (translated for native seams below; credentials are
+        # forwarded separately — REQ-NF-004, AC-13).
+        params: Dict[str, Any] = {
+            k: v for k, v in config.items() if k not in ("api_key", "options")
+        }
+        if options:
+            params.update(build_native_stream_params(provider, options))
 
         # Obtain the F02 streaming-aware client (AC-12).
-        if isinstance(getattr(self, "_attempt_lifecycle", None), LLMAttemptFileLogger):
+        governed = _attempt_lifecycle.get() is not None
+        if governed or isinstance(
+            getattr(self, "_attempt_lifecycle", None), LLMAttemptFileLogger
+        ):
             streaming_client = self._client_factory.get_or_create_client(
                 provider, config, streaming=True, single_dispatch=True
             )
@@ -4618,6 +4860,9 @@ class LLMService:
                 first_chunk_delivered = True
                 yield chunk
 
+        except AttemptLifecycleRefusal:
+            # Host policy, not a provider failure: no fallback, no second attempt.
+            raise
         except Exception as e:
             if first_chunk_delivered:
                 # Post-first-chunk error: terminal, no retry, no fallback (REQ-F-004).
@@ -4645,16 +4890,23 @@ class LLMService:
                     else _file_attempt_logger.get()
                 )
                 try:
+                    fallback_kwargs = dict(kwargs)
+                    if fallback_candidates:
+                        fallback_kwargs["fallback_candidates"] = fallback_candidates
                     resp = await self._fallback_handler.try_with_fallback_async(
                         provider,
                         current_model,
                         original_messages,
                         e,
                         self._provider_utils.get_provider_config,
-                        self._get_stream_fallback_client,
+                        (
+                            self._get_async_client
+                            if governed
+                            else self._get_stream_fallback_client
+                        ),
                         self._message_utils.convert_messages_to_langchain,
                         eligible_providers=eligible_providers,
-                        **kwargs,
+                        **fallback_kwargs,
                     )
                 finally:
                     _file_attempt_logger.reset(logger_token)

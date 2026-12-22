@@ -33,6 +33,7 @@ class ConfigValidationService:
             "openai": "OPENAI_API_KEY",
             "anthropic": "ANTHROPIC_API_KEY",
             "google": "GOOGLE_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
         }
 
     def validate_file(self, config_path: Path) -> ValidationResult:
@@ -254,7 +255,7 @@ class ConfigValidationService:
             )
             return
 
-        providers = ["openai", "anthropic", "google"]
+        providers = ["openai", "anthropic", "google", "openrouter"]
         configured_providers = []
 
         for provider in providers:

@@ -15,6 +15,19 @@ class LLMProviderConfigModel(BaseModel):
     api_key: Optional[str] = ""
     model: Optional[str] = None
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
+    base_url: Optional[str] = None
+    http_referer: Optional[str] = None
+    app_title: Optional[str] = None
+
+
+class JevConfigModel(BaseModel):
+    backend: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = ""
+    base_url: Optional[str] = None
+    cloudflare_api_token: Optional[str] = ""
+    cloudflare_account_id: Optional[str] = ""
+    timeout_seconds: Optional[float] = Field(default=None, gt=0.0)
 
 
 class LLMCallLogConfigModel(BaseModel):
@@ -26,6 +39,8 @@ class LLMConfigModel(BaseModel):
     openai: Optional[LLMProviderConfigModel] = None
     anthropic: Optional[LLMProviderConfigModel] = None
     google: Optional[LLMProviderConfigModel] = None
+    openrouter: Optional[LLMProviderConfigModel] = None
+    jev: Optional[JevConfigModel] = None
     call_log: Optional[LLMCallLogConfigModel] = None
 
 

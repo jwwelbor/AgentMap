@@ -1,6 +1,7 @@
 """Terminal cleanup helpers for runtime containers."""
 
 import asyncio
+import inspect
 from typing import Any, Callable
 
 from agentmap.async_lifecycle import (
@@ -53,6 +54,14 @@ class RuntimeCleanupMixin:
         if container is not None:
             service: LLMServiceLifecycleProtocol = container.llm_service()
             await service.shutdown()
+            jev_provider = getattr(container, "jev_classification_service", None)
+            if callable(jev_provider):
+                jev_svc = jev_provider()
+                aclose = getattr(jev_svc, "aclose", None)
+                if callable(aclose):
+                    maybe = aclose()
+                    if inspect.isawaitable(maybe):
+                        await maybe
 
     @classmethod
     async def _await_shutdown(cls: Any, container: Any | None) -> TerminalTaskOutcome:

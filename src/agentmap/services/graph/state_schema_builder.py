@@ -1,10 +1,42 @@
 """State schema builder for graph assembly."""
 
-from typing import Any, Optional, Type, TypedDict, cast
+from typing import Annotated, Any, Optional, Type, TypedDict, cast
 
 from agentmap.models.graph import Graph
 from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.logging_service import LoggingService
+
+
+def _reduce_errors(left: list[str] | None, right: list[str] | None) -> list[str]:
+    """Concatenate parallel error lists without mutating inputs."""
+    left_list = (
+        list(left)
+        if isinstance(left, (list, tuple))
+        else ([] if left is None else [str(left)])
+    )
+    right_list = (
+        list(right)
+        if isinstance(right, (list, tuple))
+        else ([] if right is None else [str(right)])
+    )
+    return [*left_list, *right_list]
+
+
+def _reduce_bool_and(left: bool | None, right: bool | None) -> bool:
+    """Combine parallel boolean lifecycle flags via logical AND."""
+    if left is None:
+        return bool(right)
+    if right is None:
+        return bool(left)
+    return bool(left and right)
+
+
+SYSTEM_FIELD_TYPES: dict[str, Any] = {
+    "errors": Annotated[list[str], _reduce_errors],
+    "graph_success": Annotated[Optional[bool], _reduce_bool_and],
+    "last_action_success": Annotated[Optional[bool], _reduce_bool_and],
+    "__policy_success": Annotated[Optional[bool], _reduce_bool_and],
+}
 
 
 class StateSchemaBuilder:
@@ -74,7 +106,7 @@ class StateSchemaBuilder:
         if not field_names:
             return dict
 
-        state_fields = {name: Any for name in field_names}
+        state_fields = {name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names}
         typed_dict_factory: Any = TypedDict
         dynamic_schema = typed_dict_factory(
             f"{graph.name}State", state_fields, total=False

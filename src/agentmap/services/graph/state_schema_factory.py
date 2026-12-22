@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, TypedDict, cast
 
 from agentmap.models.graph import Graph
 from agentmap.services.config.app_config_service import AppConfigService
+from agentmap.services.graph.state_schema_builder import SYSTEM_FIELD_TYPES
 from agentmap.services.logging_service import LoggingService
 
 
@@ -125,9 +126,9 @@ class StateSchemaFactory:
             self.logger.debug("No output fields found, using plain dict schema")
             return dict
 
-        # Create TypedDict with all fields as optional Any
+        # Create TypedDict with reducer-annotated system fields and optional Any user fields
         # Using total=False makes all fields optional (not required at initialization)
-        state_fields = {name: Any for name in field_names}
+        state_fields = {name: SYSTEM_FIELD_TYPES.get(name, Any) for name in field_names}
 
         # Create dynamic TypedDict class
         typed_dict_factory = cast(Callable[..., type], TypedDict)

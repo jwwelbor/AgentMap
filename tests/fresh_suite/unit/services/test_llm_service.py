@@ -214,7 +214,7 @@ class TestLLMService(unittest.TestCase):
                 model="claude-3-7-sonnet-20250219",
                 temperature=0.3,
                 routing_context=routing_context,
-                eligible_providers=["openai", "anthropic", "google"],
+                eligible_providers=["openai", "anthropic", "google", "openrouter"],
                 cache_system_prompt=False,
             )
 
@@ -312,7 +312,7 @@ class TestLLMService(unittest.TestCase):
                 model="gpt-4o-mini",
                 temperature=0.5,
                 routing_context=routing_context,
-                eligible_providers=["openai", "anthropic", "google"],
+                eligible_providers=["openai", "anthropic", "google", "openrouter"],
                 cache_system_prompt=False,
             )
 

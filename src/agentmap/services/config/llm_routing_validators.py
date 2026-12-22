@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Dict, List
 
 from agentmap.services.llm.provider_names import canonicalize_provider
+from agentmap.services.llm.provider_options import validate_provider_options
 from agentmap.services.routing.types import get_valid_complexity_levels
 
 if TYPE_CHECKING:
@@ -163,14 +164,22 @@ def validate_activities_config(
             # Validate tier-level max_tokens
             _validate_max_tokens_value(plan.get("max_tokens"), location, errors)
 
-            # Validate primary candidate max_tokens
+            # Validate primary candidate max_tokens and options
             primary = plan.get("primary")
             if isinstance(primary, dict):
                 _validate_max_tokens_value(
                     primary.get("max_tokens"), f"{location}.primary", errors
                 )
+                if "options" in primary:
+                    errors.extend(
+                        validate_provider_options(
+                            primary.get("provider"),
+                            primary.get("options"),
+                            f"{location}.primary",
+                        )
+                    )
 
-            # Validate fallback candidates max_tokens
+            # Validate fallback candidates max_tokens and options
             for i, fallback in enumerate(plan.get("fallbacks", [])):
                 if isinstance(fallback, dict):
                     _validate_max_tokens_value(
@@ -178,6 +187,14 @@ def validate_activities_config(
                         f"{location}.fallbacks[{i}]",
                         errors,
                     )
+                    if "options" in fallback:
+                        errors.extend(
+                            validate_provider_options(
+                                fallback.get("provider"),
+                                fallback.get("options"),
+                                f"{location}.fallbacks[{i}]",
+                            )
+                        )
 
     return errors
 

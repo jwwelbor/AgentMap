@@ -270,19 +270,6 @@ async def test_receipt_calculation_failure_retains_usage_and_request_identity__b
     assert ledger.rows["1"].classification == "receipt_error"
 
 
-@pytest.mark.asyncio
-async def test_streaming_rejects_lifecycle_instead_of_ignoring_it__b102():
-    svc = service_with_client(Mock())
-    with pytest.raises(LLMConfigurationError, match="attempt_lifecycle"):
-        async for _ in svc.call_llm_stream_async(
-            [{"role": "user", "content": "synthetic"}],
-            provider="openai",
-            attempt_lifecycle=Ledger(),
-        ):
-            pytest.fail("unsupported governed streaming dispatched")
-    svc._client_factory.get_or_create_client.assert_not_called()
-
-
 def test_sync_api_rejects_lifecycle_instead_of_ignoring_it__b102():
     svc = service_with_client(Mock())
     with pytest.raises(LLMConfigurationError, match="attempt_lifecycle"):

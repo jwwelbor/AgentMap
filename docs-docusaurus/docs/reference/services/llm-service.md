@@ -814,6 +814,7 @@ An unsupported cache mode (e.g. requesting prompt caching from a provider that d
 |---|---|---|
 | `cost` | `Optional[LLMCostBreakdown]` | Deterministic cost computed from `usage` and the configured `llm.pricing` catalog. `None` when pricing is unconfigured, no catalog entry matches the resolved provider/model, or any positive-count usage bucket lacks a configured rate — never a partial or fabricated total. |
 | `tool_calls` | `Optional[List[LLMToolCall]]` | Normalized tool calls the model requested. `None` when the response carried none — never an empty list. See [Tool Calling](#tool-calling) below. |
+| `provider_metadata` | `Optional[Dict[str, Any]]` | Allowlisted, opaque assistant-turn metadata that a provider requires echoed back on the next turn of a tool loop (for example Gemini's `__gemini_function_call_thought_signatures__`). `None` when absent; omitted from `repr`. |
 | `text_status` | `Literal["text", "empty", "non_text"]` | `text` means visible text is available. `empty` means the provider returned no visible content. `non_text` means the provider returned only non-text content. In both non-text cases, raw provider blocks are not copied into `text`. |
 
 `LLMCostBreakdown` (`agentmap.models.llm_cost.LLMCostBreakdown`) fields:
@@ -972,15 +973,19 @@ response = await llm_service.call_llm_async(
 )
 
 if response.tool_calls:
-    # Echo the assistant's tool_calls back so the model sees its own prior turn
-    messages.append({
+    # Echo the assistant's tool_calls (and any opaque provider_metadata, such
+    # as Gemini thought signatures) back so the model sees its own prior turn
+    assistant_msg = {
         "role": "assistant",
         "content": response.text,
         "tool_calls": [
             {"id": tc.id, "name": tc.name, "args": tc.arguments}
             for tc in response.tool_calls
         ],
-    })
+    }
+    if response.provider_metadata is not None:
+        assistant_msg["provider_metadata"] = response.provider_metadata
+    messages.append(assistant_msg)
 
     # Execute each requested tool yourself, then reply with role: "tool"
     for tc in response.tool_calls:
@@ -1014,7 +1019,7 @@ print(response.text)
 | Message shape | Required fields | Converts to |
 |---|---|---|
 | `{"role": "tool", "tool_call_id": ..., "content": ...}` | `tool_call_id` | LangChain `ToolMessage`. Missing `tool_call_id` raises `LLMServiceError` — never silently coerced to a `HumanMessage`. |
-| `{"role": "assistant", "content": ..., "tool_calls": [...]}` | — | LangChain `AIMessage` with `tool_calls` preserved. Each entry in `tool_calls` is shaped `{"id", "name", "args"}` — the same shape LangChain itself uses, not `LLMToolCall`'s `arguments` field name. |
+| `{"role": "assistant", "content": ..., "tool_calls": [...], "provider_metadata": ...}` | — | LangChain `AIMessage` with `tool_calls` preserved. Each entry in `tool_calls` is shaped `{"id", "name", "args"}` — the same shape LangChain itself uses, not `LLMToolCall`'s `arguments` field name. Optional `provider_metadata` (echoed verbatim from `response.provider_metadata`) restores allowlisted keys such as Gemini's `__gemini_function_call_thought_signatures__` onto `AIMessage.additional_kwargs`; unknown keys are ignored, and omitting it behaves identically to before. |
 
 ### Failure behavior
 

@@ -17,7 +17,11 @@ from agentmap.services.llm.attempt_lifecycle import (
 )
 from agentmap.services.llm.cost_calculator import LLMCostCalculator
 from agentmap.services.llm.response_observer import response_collector
-from agentmap.services.llm.usage_presence import capture_measurements, pricing_usage
+from agentmap.services.llm.usage_presence import (
+    capture_measurements,
+    extract_provider_reported_cost,
+    pricing_usage,
+)
 from agentmap.services.protocols.service_protocols import LLMAttemptLifecycleProtocol
 
 _Accounting = Tuple[Optional[LLMUsage], Optional[LLMCostBreakdown]]
@@ -79,7 +83,10 @@ def governed_accounting_callbacks(
             capture_error = measurement_error
             usage, values = accumulator.outcome.usage, None
         else:
-            accumulator.outcome = replace(accumulator.outcome, usage=usage)
+            reported = extract_provider_reported_cost(provider, collector.evidence)
+            accumulator.outcome = replace(
+                accumulator.outcome, usage=usage, provider_reported_cost=reported
+            )
 
         def calculate(_: Optional[LLMUsage]) -> Optional[LLMCostBreakdown]:
             if capture_error is not None:

@@ -66,6 +66,8 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
+from agentmap._version import __version__
+
 __author__ = "John Welborn"
 __license__ = "MIT"
 __copyright__ = "Copyright 2025 John Welborn"

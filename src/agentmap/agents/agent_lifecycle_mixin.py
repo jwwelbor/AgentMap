@@ -205,11 +205,17 @@ class AgentLifecycleMixin:
         tracking_service.record_node_result(tracker, self.name, False, error=error_msg)
         graph_success = tracking_service.update_graph_success(tracker)
 
-        error_updates = {
+        error_updates: Dict[str, Any] = {
             "graph_success": graph_success,
             "last_action_success": False,
             "errors": [error_msg],
         }
+        output_fields = getattr(self, "output_fields", None)
+        if output_fields and len(output_fields) == 1:
+            error_updates[output_fields[0]] = {
+                "_branch_error": error_msg,
+                "success": False,
+            }
 
         try:
             self._post_process(state, inputs, error_updates)

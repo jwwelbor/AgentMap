@@ -5,12 +5,14 @@ This module provides the main routing service that orchestrates complexity analy
 matrix lookups, provider selection, and fallback strategies for optimal LLM routing.
 """
 
+import copy
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from agentmap.exceptions.service_exceptions import LLMConfigurationError
 from agentmap.services.config.llm_routing_config_service import LLMRoutingConfigService
 from agentmap.services.llm.provider_names import canonicalize_provider
+from agentmap.services.llm.provider_options import options_cache_key_suffix
 from agentmap.services.logging_service import LoggingService
 from agentmap.services.routing.activity_routing import ActivityRoutingTable
 from agentmap.services.routing.cache import RoutingCache
@@ -375,25 +377,49 @@ class LLMRoutingService:
         activity_table = ActivityRoutingTable(self.routing_config, self._logger)
         ordered: List[Dict[str, Any]] = []
         seen_pairs: Set[Tuple[str, str]] = set()
+        seen_activity_keys: Set[Tuple[str, str, str]] = set()
         available_keys = set(map(canonicalize_provider, available_providers))
 
         # 1) Activity-driven plan (primary + fallbacks)
-        for entry in activity_table.plan(ctx.activity, complexity_key):
+        activity_plan = activity_table.plan(ctx.activity, complexity_key)
+        unavailable_activity_providers: List[str] = []
+        for entry in activity_plan:
             provider = entry.get("provider")
             model = entry.get("model")
             if not provider or not model:
                 continue
             provider_key = canonicalize_provider(provider)
             if provider_key not in available_keys:
+                self._logger.warning(
+                    "Activity '%s' provider '%s' is unavailable; skipping candidate",
+                    ctx.activity,
+                    provider,
+                )
+                unavailable_activity_providers.append(str(provider))
                 continue
-            pair = (provider_key, model)
-            if pair in seen_pairs:
+            entry_options = entry.get("options")
+            activity_key = (
+                provider_key,
+                model,
+                options_cache_key_suffix(entry_options),
+            )
+            if activity_key in seen_activity_keys:
                 continue
             candidate: Dict[str, Any] = {"provider": provider, "model": model}
             if "max_tokens" in entry:
                 candidate["max_tokens"] = entry["max_tokens"]
+            if entry_options:
+                candidate["options"] = copy.deepcopy(entry_options)
             ordered.append(candidate)
-            seen_pairs.add(pair)
+            seen_activity_keys.add(activity_key)
+            seen_pairs.add((provider_key, model))
+
+        if activity_plan and not ordered:
+            missing = ", ".join(dict.fromkeys(unavailable_activity_providers))
+            raise LLMConfigurationError(
+                f"Activity '{ctx.activity}' has no available configured provider "
+                f"(unavailable: {missing or 'none'})"
+            )
 
         # 2) Matrix-based backstops for remaining providers
         for provider in available_providers:
@@ -447,6 +473,19 @@ class LLMRoutingService:
 
         available_set = set(map(canonicalize_provider, available_providers))
         activity = routing_context.activity
+        activity_plan_keys: Set[Tuple[str, str, str]] = set()
+        if activity:
+            plan_entries = ActivityRoutingTable(self.routing_config, self._logger).plan(
+                activity, str(complexity).lower()
+            )
+            activity_plan_keys = {
+                (
+                    canonicalize_provider(entry["provider"]),
+                    entry["model"],
+                    options_cache_key_suffix(entry.get("options")),
+                )
+                for entry in plan_entries
+            }
 
         for index, candidate in enumerate(candidates):
             provider = candidate.get("provider")
@@ -463,6 +502,20 @@ class LLMRoutingService:
                 else "Routing matrix candidate"
             )
             confidence = 0.9 if index == 0 else 0.7
+            candidate_options = candidate.get("options")
+            fallback_candidates = [
+                copy.deepcopy(rem)
+                for rem in candidates[index + 1 :]
+                if rem.get("provider")
+                and rem.get("model")
+                and canonicalize_provider(rem["provider"]) in available_set
+                and (
+                    canonicalize_provider(rem["provider"]),
+                    rem["model"],
+                    options_cache_key_suffix(rem.get("options")),
+                )
+                in activity_plan_keys
+            ]
 
             return RoutingDecision(
                 provider=provider,
@@ -472,6 +525,8 @@ class LLMRoutingService:
                 reasoning=reasoning,
                 fallback_used=index > 0,
                 max_tokens=candidate.get("max_tokens"),
+                options=copy.deepcopy(candidate_options) if candidate_options else None,
+                fallback_candidates=fallback_candidates,
             )
 
         return None
@@ -495,6 +550,7 @@ class LLMRoutingService:
             available_providers=available_providers,
             provider_preference=routing_context.provider_preference,
             cost_optimization=routing_context.cost_optimization,
+            activity=routing_context.activity,
         )
 
     def _cache_decision(
@@ -518,6 +574,7 @@ class LLMRoutingService:
             decision=decision,
             provider_preference=routing_context.provider_preference,
             cost_optimization=routing_context.cost_optimization,
+            activity=routing_context.activity,
         )
 
     def recover_route(

@@ -188,10 +188,12 @@ class RoutingDecision:
     fallback_used: bool = False
     cache_hit: bool = False
     max_tokens: Optional[int] = None
+    options: Optional[Dict[str, Any]] = None
+    fallback_candidates: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert routing decision to dictionary."""
-        return {
+        result: Dict[str, Any] = {
             "provider": self.provider,
             "model": self.model,
             "complexity": str(self.complexity),
@@ -201,6 +203,9 @@ class RoutingDecision:
             "cache_hit": self.cache_hit,
             "max_tokens": self.max_tokens,
         }
+        if self.options is not None:
+            result["options"] = self.options
+        return result
 
 
 @dataclass

@@ -26,7 +26,7 @@ class ProviderManager:
 
     # Known providers by category
     KNOWN_PROVIDERS = {
-        "llm": ["openai", "anthropic", "google"],
+        "llm": ["openai", "anthropic", "google", "openrouter"],
         "storage": ["csv", "json", "file", "firebase", "vector", "blob"],
     }
 

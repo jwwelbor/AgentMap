@@ -1049,3 +1049,22 @@ class VectorStorageServiceProtocol(Protocol):
             List of (id, score, metadata) tuples
         """
         ...
+
+
+@runtime_checkable
+class JevClassificationServiceProtocol(Protocol):
+    """Protocol for governed Jev (TypeSafe System One) classification calls."""
+
+    async def classify_async(
+        self,
+        question: str,
+        allowed_answers: Any,
+        context: Any,
+        *,
+        model: Optional[str] = None,
+        backend: Optional[str] = None,
+        attempt_lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Classify context against a fixed question and allowed answers."""
+        ...

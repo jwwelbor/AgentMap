@@ -14,6 +14,7 @@ from agentmap.exceptions import LLMConfigurationError, LLMLifecycleCleanupError
 from agentmap.services.llm.invocation_lease import GovernedUseLease, governed_use_lease
 from agentmap.services.llm.observed_clients import ObservedResources
 from agentmap.services.llm.ordinary_lifecycle import OrdinaryClientLifecycleMixin
+from agentmap.services.llm.provider_options import options_cache_key_suffix
 
 
 class GovernedClientLifecycleMixin(OrdinaryClientLifecycleMixin):
@@ -252,6 +253,7 @@ class GovernedClientLifecycleMixin(OrdinaryClientLifecycleMixin):
             f"{config.get('max_tokens')}_{config.get('temperature', 0.7)!r}_{streaming}"
             + ("_governed_single_dispatch" if governed else "")
             + ("_ordinary_single_dispatch" if single_dispatch else "")
+            + options_cache_key_suffix(config.get("options"))
         )
 
     def _finish_pending_token(self, api_key: str, token: str) -> None:

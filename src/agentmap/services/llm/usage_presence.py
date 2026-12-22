@@ -4,7 +4,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 from agentmap.models.llm_attempt import LLMResponseEvidence
@@ -28,6 +28,13 @@ _FIELDS: Dict[str, Tuple[str, Dict[str, str]]] = {
             "output_tokens": "completion_tokens",
         },
     ),
+    "openrouter": (
+        "usage",
+        {
+            "input_tokens": "prompt_tokens",
+            "output_tokens": "completion_tokens",
+        },
+    ),
     "google": (
         "usageMetadata",
         {
@@ -36,6 +43,10 @@ _FIELDS: Dict[str, Tuple[str, Dict[str, str]]] = {
             "cache_read_input_tokens": "cachedContentTokenCount",
         },
     ),
+}
+_OPENAI_RESPONSES_FIELDS: Dict[str, str] = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
 }
 _RATE_NAMES = {
     "input_tokens": "input_per_1m",
@@ -55,40 +66,65 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
     return decoded
 
 
-def _decode_usage_container(
-    evidence: object, container: str
-) -> Optional[Dict[str, Any]]:
-    """Distinguish unavailable containers from valid optional-field omission."""
-    if not isinstance(evidence, LLMResponseEvidence):
-        return None
-    if evidence.body is None:
+def _decode_payload(evidence: object) -> Optional[Dict[str, Any]]:
+    """Decode the top-level JSON object from response evidence, if valid."""
+    if not isinstance(evidence, LLMResponseEvidence) or evidence.body is None:
         return None
     try:
         payload = json.loads(evidence.body, object_pairs_hook=_unique_object)
     except (ValueError, UnicodeError, TypeError):
         return None
-    source = payload.get(container) if isinstance(payload, dict) else None
-    return source if isinstance(source, dict) else None
+    return payload if isinstance(payload, dict) else None
+
+
+def _is_openai_responses(payload: Dict[str, Any], source: Dict[str, Any]) -> bool:
+    """Detect an OpenAI Responses API payload vs Chat Completions."""
+    return (
+        payload.get("object") == "response"
+        or "input_tokens" in source
+        or "output_tokens" in source
+        or "input_tokens_details" in source
+    )
+
+
+def _extract_openai_cache_read(
+    source: Dict[str, Any], details_key: str, values: Dict[str, Any]
+) -> None:
+    if details_key not in source:
+        return
+    details = source[details_key]
+    if isinstance(details, dict):
+        if "cached_tokens" in details:
+            values["cache_read_input_tokens"] = details["cached_tokens"]
+    else:
+        values["cache_read_input_tokens"] = None
 
 
 def _provider_measurements(
-    provider: str, source: Dict[str, Any], fields: Dict[str, str]
+    provider: str,
+    payload: Dict[str, Any],
+    source: Dict[str, Any],
+    fields: Dict[str, str],
 ) -> Dict[str, Any]:
     """Copy present provider fields without validating or defaulting counts."""
+    is_openai_like = provider in {"openai", "openrouter"}
+    details_key = "prompt_tokens_details"
+    if is_openai_like and _is_openai_responses(payload, source):
+        fields = _OPENAI_RESPONSES_FIELDS
+        details_key = "input_tokens_details"
     values = {target: source[key] for target, key in fields.items() if key in source}
-    if provider == "openai" and "prompt_tokens_details" in source:
-        details = source["prompt_tokens_details"]
-        if isinstance(details, dict):
-            if "cached_tokens" in details:
-                values["cache_read_input_tokens"] = details["cached_tokens"]
-        else:
-            values["cache_read_input_tokens"] = None
+    if is_openai_like:
+        _extract_openai_cache_read(source, details_key, values)
     if provider == "google" and "thoughtsTokenCount" in source:
         values["output_tokens"] = (
             values.get("output_tokens"),
             source["thoughtsTokenCount"],
         )
     return values
+
+
+def _is_http_error(evidence: LLMResponseEvidence) -> bool:
+    return evidence.http_status is not None and evidence.http_status >= 400
 
 
 def provider_usage_presence(
@@ -102,10 +138,15 @@ def provider_usage_presence(
     ):
         return None
     container, fields = _FIELDS[provider]
-    source = _decode_usage_container(evidence, container)
-    if source is None:
-        return {_CONTAINER_UNAVAILABLE: True}
-    return _provider_measurements(provider, source, fields)
+    payload = _decode_payload(evidence)
+    source = payload.get(container) if payload is not None else None
+    if not isinstance(source, dict):
+        return None if _is_http_error(evidence) else {_CONTAINER_UNAVAILABLE: True}
+    assert payload is not None
+    values = _provider_measurements(provider, payload, source, fields)
+    if not values and _is_http_error(evidence):
+        return None
+    return values
 
 
 def _measurement(value: Any) -> Optional[int]:
@@ -165,7 +206,10 @@ def _inclusive_cache_pricing_usage(
     usage: LLMUsage, values: Mapping[str, Any], provider: str
 ) -> Optional[LLMUsage]:
     """Subtract inclusive cache tokens in a pricing copy of the measurements."""
-    if provider not in {"openai", "google"} or "cache_read_input_tokens" not in values:
+    if (
+        provider not in {"openai", "openrouter", "google"}
+        or "cache_read_input_tokens" not in values
+    ):
         return usage
     cached, total = usage.cache_read_input_tokens, usage.input_tokens
     if cached is None or total is None or cached > total:
@@ -189,3 +233,26 @@ def pricing_usage(
     if not _required_buckets_are_priceable(usage, values, rates):
         return None
     return _inclusive_cache_pricing_usage(usage, values, provider)
+
+
+def parse_non_negative_decimal(raw: Any) -> Optional[Decimal]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() and value >= 0 else None
+
+
+def extract_provider_reported_cost(
+    provider: str, evidence: LLMResponseEvidence
+) -> Optional[Decimal]:
+    """Return provider-reported cost from response evidence when present."""
+    if provider != "openrouter" or not isinstance(evidence, LLMResponseEvidence):
+        return None
+    payload = _decode_payload(evidence)
+    usage = payload.get("usage") if isinstance(payload, Mapping) else None
+    if not isinstance(usage, Mapping):
+        return None
+    return parse_non_negative_decimal(usage.get("cost"))

@@ -64,14 +64,20 @@ class LLMProviderUtils:
         config = self.configuration.get_llm_config(provider)
 
         if not isinstance(config, dict) or not config:
-            raise LLMConfigurationError(
-                f"No configuration found for provider: {provider}"
-            )
+            env_key = os.environ.get(self.get_api_key_env_var(provider), "")
+            if provider == "openrouter" and env_key:
+                config = {}
+            else:
+                raise LLMConfigurationError(
+                    f"No configuration found for provider: {provider}"
+                )
+        else:
+            config = dict(config)
 
         # Ensure required fields have defaults
         defaults = self.get_provider_defaults(provider)
         for key, default_value in defaults.items():
-            if key not in config:
+            if key not in config or (key == "api_key" and not config[key]):
                 config[key] = default_value
 
         return config
@@ -86,13 +92,21 @@ class LLMProviderUtils:
         Returns:
             Dictionary of default configuration values
         """
+        api_key_env_var = self.get_api_key_env_var(provider)
         default_model = self.llm_models_config.get_default_model(provider)
+
+        if provider == "openrouter":
+            defaults: Dict[str, Any] = {
+                "temperature": 0.7,
+                "api_key": os.environ.get(api_key_env_var, ""),
+                "base_url": "https://openrouter.ai/api/v1",
+            }
+            if default_model:
+                defaults["model"] = default_model
+            return defaults
 
         if not default_model:
             return {}
-
-        # Get API key environment variable name
-        api_key_env_var = self.get_api_key_env_var(provider)
 
         return {
             "model": default_model,
@@ -110,21 +124,23 @@ class LLMProviderUtils:
         available_providers = []
 
         # Check each provider for configuration and API key
-        providers_to_check = ["openai", "anthropic", "google"]
+        providers_to_check = ["openai", "anthropic", "google", "openrouter"]
 
         for provider in providers_to_check:
             try:
                 config = self.configuration.get_llm_config(provider)
+                env_key = os.environ.get(self.get_api_key_env_var(provider))
                 if config:
                     # Check if API key is available
-                    api_key = config.get("api_key") or os.environ.get(
-                        self.get_api_key_env_var(provider)
-                    )
+                    api_key = config.get("api_key") or env_key
                     if api_key:
                         available_providers.append(provider)
                         self._logger.debug(f"Provider {provider} is available")
                     else:
                         self._logger.debug(f"Provider {provider} missing API key")
+                elif provider == "openrouter" and env_key:
+                    available_providers.append(provider)
+                    self._logger.debug(f"Provider {provider} is available via env")
                 else:
                     self._logger.debug(f"Provider {provider} not configured")
             except Exception as e:
@@ -146,6 +162,7 @@ class LLMProviderUtils:
             "openai": "OPENAI_API_KEY",
             "anthropic": "ANTHROPIC_API_KEY",
             "google": "GOOGLE_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
         }
         return env_vars.get(provider, f"{provider.upper()}_API_KEY")
 
