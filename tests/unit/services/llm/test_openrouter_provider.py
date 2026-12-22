@@ -578,7 +578,7 @@ async def test_openrouter_missing_key_warns_before_explicit_activity_fallback(
     assert response.resolved_provider == "openai"
     assert response.resolved_model == OPENAI_MODEL
     assert len(requests) == 1
-    assert "api.openai.com" in str(requests[0].url)
+    assert requests[0].url.host == "api.openai.com"
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("gm_with_fallback" in msg and "openrouter" in msg for msg in warnings)
 
