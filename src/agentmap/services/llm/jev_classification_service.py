@@ -336,9 +336,44 @@ class JevClassificationService:
         self._logger = logging_service.get_class_logger(self)
         self._attempt_lifecycle = attempt_lifecycle
         self._http_transport = http_transport
+        self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._cost_calculator = LLMCostCalculator(
             app_config_service.get_llm_pricing_config(), logging_service
         )
+
+    async def _get_or_create_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        client = self._client
+        owner_loop = self._client_loop
+        if client is not None and (
+            client.is_closed or owner_loop is not loop or owner_loop.is_closed()
+        ):
+            if owner_loop is loop and not client.is_closed:
+                await client.aclose()
+            self._client = None
+            self._client_loop = None
+            client = None
+        if client is None:
+            client = httpx.AsyncClient(transport=self._http_transport)
+            self._client = client
+            self._client_loop = loop
+        return client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP client when still bound to the active loop."""
+        client = self._client
+        owner_loop = self._client_loop
+        self._client = None
+        self._client_loop = None
+        if client is None or client.is_closed:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if owner_loop is running:
+            await client.aclose()
 
     def _get_jev_config(self) -> Dict[str, Any]:
         raw = self._config.get_llm_config("jev")
@@ -481,12 +516,10 @@ class JevClassificationService:
         request_id: Optional[str] = None
 
         try:
-            async with httpx.AsyncClient(
-                transport=self._http_transport, timeout=resolved_timeout
-            ) as client:
-                http_response = await client.post(
-                    endpoint.url, json=body, headers=headers
-                )
+            client = await self._get_or_create_client()
+            http_response = await client.post(
+                endpoint.url, json=body, headers=headers, timeout=resolved_timeout
+            )
             latency_ms = (time.monotonic() - start) * 1000.0
             response_dt = datetime.now(timezone.utc)
             raw_bytes = http_response.content

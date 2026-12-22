@@ -596,3 +596,75 @@ async def test_jev_evaluate_async_settles_cancelled_under_outer_wait_for(
     assert outcome.error_type == "CancelledError"
     assert outcome.cost_usd is None
     assert "ts-test-secret-key" not in (outcome.error_message or "")
+
+
+def test_jev_reuses_pooled_client_and_handles_timeout_and_new_loops(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+    from agentmap.models.jev_classification import JevQuestion
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+
+    created_clients: list[Any] = []
+    seen_timeouts: list[Any] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, *, transport: Any = None) -> None:
+            self.transport = transport
+            self.is_closed = False
+            self.closed_count = 0
+            created_clients.append(self)
+
+        async def post(
+            self, url: str, *, json: Any, headers: Any, timeout: Any = None
+        ) -> httpx.Response:
+            seen_timeouts.append(timeout)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-latest",
+                    "answers": {
+                        "route": {
+                            "type": "choice",
+                            "choice": "combat",
+                            "probabilities": {"combat": 0.9, "fallback": 0.1},
+                            "confidence": 0.9,
+                        }
+                    },
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                },
+            )
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+            self.closed_count += 1
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    service, _ = _make_service(lambda _r: httpx.Response(200))
+    q = {
+        "route": JevQuestion(
+            question_type="choice",
+            instructions="Pick route",
+            criteria={"combat": "c", "fallback": "f"},
+        )
+    }
+
+    async def _run_two() -> None:
+        await service.evaluate_async(q, context="a", timeout=1.5)
+        await service.evaluate_async(q, context="b", timeout=3.25)
+        assert len(created_clients) == 1
+
+    asyncio.run(_run_two())
+    assert seen_timeouts == [1.5, 3.25]
+
+    async def _run_on_second_loop() -> None:
+        await service.evaluate_async(q, context="c", timeout=2.0)
+        assert len(created_clients) == 2
+        await service.aclose()
+        assert created_clients[1].is_closed is True
+
+    asyncio.run(_run_on_second_loop())
+
