@@ -196,8 +196,22 @@ QUALIFIED_VERSIONS = {
     "google": {"langchain-google-genai": "4.0.0", "google-genai": "1.55.0"},
 }
 
+# Additional inspected generations accepted by qualify_observation without
+# changing QUALIFIED_VERSIONS / pyproject.toml pins.
+ADDITIONAL_QUALIFIED_VERSIONS: dict[str, tuple[dict[str, str], ...]] = {
+    "google": (
+        {"langchain-google-genai": "4.6.0", "google-genai": "3.12.0"},
+    ),
+}
+
 
 def qualify_observation(provider: str) -> None:
+    accepted = (QUALIFIED_VERSIONS[provider], *ADDITIONAL_QUALIFIED_VERSIONS.get(provider, ()))
+    if any(
+        all(version(package) == qualified for package, qualified in candidate.items())
+        for candidate in accepted
+    ):
+        return
     for package, qualified in QUALIFIED_VERSIONS[provider].items():
         if version(package) != qualified:
             raise LLMDependencyError(

@@ -15,6 +15,7 @@ and answer validation.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -32,7 +33,12 @@ from agentmap.exceptions import (
     LLMProviderError,
     LLMTimeoutError,
 )
-from agentmap.models.jev_classification import JevClassificationResult
+from agentmap.models.jev_classification import (
+    JevAnswer,
+    JevClassificationResult,
+    JevEvaluationResult,
+    JevQuestion,
+)
 from agentmap.models.llm_attempt import (
     LLMAttemptDescription,
     LLMAttemptOutcome,
@@ -190,19 +196,33 @@ def _unwrap_payload(
     return body, None
 
 
-def _parse_answer(
-    payload: Mapping[str, Any], allowed_answers: Mapping[str, str]
-) -> Tuple[str, Dict[str, float], Optional[float]]:
-    """Parse and strictly validate the chosen answer and probability map."""
-    answers = payload.get("answers")
-    if not isinstance(answers, Mapping):
-        raise LLMProviderError("Jev response missing 'answers' object")
-    entry = answers.get(_QUESTION_KEY)
+def _parse_single_answer(
+    question_key: str,
+    entry: Any,
+    spec: Tuple[str, Optional[Dict[str, str]]],
+) -> JevAnswer:
+    """Parse and strictly validate one typed question answer."""
+    qtype, allowed_answers = spec
     if not isinstance(entry, Mapping):
         raise LLMProviderError(
-            f"Jev response missing answer for question '{_QUESTION_KEY}'"
+            f"Jev response missing answer object for question '{question_key}'"
         )
 
+    if qtype == "noul":
+        raw_noul = entry.get("noul")
+        if isinstance(raw_noul, bool) or not isinstance(raw_noul, (int, float)):
+            raise LLMProviderError(
+                f"Jev returned non-numeric noul probability for question '{question_key}'"
+            )
+        noul = float(raw_noul)
+        if not math.isfinite(noul) or noul < 0.0 or noul > 1.0:
+            raise LLMProviderError(
+                f"Jev returned out-of-range noul probability {noul!r} "
+                f"for question '{question_key}'"
+            )
+        return JevAnswer(question_type="noul", noul=noul)
+
+    assert allowed_answers is not None
     raw_choice = entry.get("choice")
     if not isinstance(raw_choice, str) or raw_choice not in allowed_answers:
         raise LLMProviderError(
@@ -237,7 +257,69 @@ def _parse_answer(
         if isinstance(raw_conf, (int, float)) and math.isfinite(float(raw_conf)):
             confidence = float(raw_conf)
 
-    return raw_choice, probabilities, confidence
+    return JevAnswer(
+        question_type="choice",
+        choice=raw_choice,
+        probabilities=probabilities,
+        confidence=confidence,
+    )
+
+
+def _normalize_questions(
+    questions: Mapping[str, JevQuestion],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Tuple[str, Optional[Dict[str, str]]]]]:
+    """Validate and serialize typed Jev question primitives."""
+    if not isinstance(questions, Mapping) or not questions:
+        raise ValueError("questions must be a non-empty mapping of JevQuestion")
+    wire_questions: Dict[str, Dict[str, Any]] = {}
+    specs: Dict[str, Tuple[str, Optional[Dict[str, str]]]] = {}
+    for raw_key, q in questions.items():
+        key = str(raw_key).strip()
+        if not key:
+            raise ValueError("question keys must be non-empty")
+        if not isinstance(q, JevQuestion):
+            raise ValueError(f"question '{key}' must be a JevQuestion instance")
+        if not isinstance(q.instructions, str) or not q.instructions.strip():
+            raise ValueError(f"question '{key}' instructions must be non-empty")
+        qtype = str(q.question_type).strip().lower()
+        if qtype == "choice":
+            if q.criteria is None:
+                raise ValueError(f"choice question '{key}' requires criteria")
+            criteria = _normalize_criteria(q.criteria)
+            wire_questions[key] = {
+                "type": "choice",
+                "instructions": q.instructions,
+                "criteria": criteria,
+            }
+            specs[key] = ("choice", criteria)
+        elif qtype == "noul":
+            wire_questions[key] = {
+                "type": "noul",
+                "instructions": q.instructions,
+            }
+            specs[key] = ("noul", None)
+        else:
+            raise ValueError(
+                f"Unsupported Jev question_type {q.question_type!r} for '{key}'; "
+                "expected 'choice' or 'noul'"
+            )
+    return wire_questions, specs
+
+
+def _parse_answers(
+    payload: Mapping[str, Any],
+    specs: Mapping[str, Tuple[str, Optional[Dict[str, str]]]],
+) -> Dict[str, JevAnswer]:
+    """Parse and strictly validate every requested question answer."""
+    answers = payload.get("answers")
+    if not isinstance(answers, Mapping):
+        raise LLMProviderError("Jev response missing 'answers' object")
+    parsed: Dict[str, JevAnswer] = {}
+    for key, spec in specs.items():
+        if key not in answers:
+            raise LLMProviderError(f"Jev response missing answer for question '{key}'")
+        parsed[key] = _parse_single_answer(key, answers[key], spec)
+    return parsed
 
 
 class JevClassificationService:
@@ -341,21 +423,18 @@ class JevClassificationService:
             include_model_in_body=False,
         )
 
-    async def classify_async(
+    async def evaluate_async(
         self,
-        question: str,
-        allowed_answers: Union[Sequence[str], Mapping[str, str]],
+        questions: Mapping[str, JevQuestion],
         context: Any,
         *,
         model: Optional[str] = None,
         backend: Optional[str] = None,
         attempt_lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
         timeout: Optional[float] = None,
-    ) -> JevClassificationResult:
-        """Classify ``context`` against ``question`` and fixed ``allowed_answers``."""
-        if not isinstance(question, str) or not question.strip():
-            raise ValueError("question must be a non-empty string")
-        criteria = _normalize_criteria(allowed_answers)
+    ) -> JevEvaluationResult:
+        """Evaluate one or more typed Jev questions against shared ``context``."""
+        wire_questions, specs = _normalize_questions(questions)
         endpoint = self._resolve_endpoint(backend, model)
 
         cfg = self._get_jev_config()
@@ -384,13 +463,7 @@ class JevClassificationService:
 
         body: Dict[str, Any] = {
             "state": context,
-            "questions": {
-                _QUESTION_KEY: {
-                    "type": "choice",
-                    "instructions": question,
-                    "criteria": criteria,
-                }
-            },
+            "questions": wire_questions,
         }
         if endpoint.include_model_in_body:
             body["model"] = endpoint.model
@@ -450,11 +523,28 @@ class JevClassificationService:
 
             request_id = _extract_request_id(http_response.headers, payload)
             usage = _extract_usage(payload)
-            chosen_answer, probabilities, confidence = _parse_answer(payload, criteria)
+            answers = _parse_answers(payload, specs)
             cost = self._cost_calculator.calculate(
                 usage, endpoint.backend, endpoint.model
             )
 
+        except asyncio.CancelledError as error:
+            redacted = _scrub_secret(
+                str(error) or "request cancelled", endpoint.token
+            )
+            await asyncio.shield(
+                self._settle_failure(
+                    lifecycle,
+                    attempt_id,
+                    classification="cancelled",
+                    error_type=type(error).__name__,
+                    error_message=redacted,
+                    evidence=evidence,
+                    response_datetime=response_dt,
+                    usage=usage,
+                )
+            )
+            raise
         except httpx.TimeoutException as error:
             redacted = _scrub_secret(str(error) or "request timed out", endpoint.token)
             timeout_error = LLMTimeoutError(
@@ -525,16 +615,57 @@ class JevClassificationService:
                 ),
             )
 
-        return JevClassificationResult(
-            chosen_answer=chosen_answer,
-            probabilities=probabilities,
-            confidence=confidence,
+        return JevEvaluationResult(
+            answers=answers,
             usage=usage,
             cost=cost,
             latency_ms=latency_ms,
             resolved_provider=endpoint.backend,
             resolved_model=endpoint.model,
             provider_request_id=request_id,
+        )
+
+    async def classify_async(
+        self,
+        question: str,
+        allowed_answers: Union[Sequence[str], Mapping[str, str]],
+        context: Any,
+        *,
+        model: Optional[str] = None,
+        backend: Optional[str] = None,
+        attempt_lifecycle: Optional[LLMAttemptLifecycleProtocol] = None,
+        timeout: Optional[float] = None,
+    ) -> JevClassificationResult:
+        """Classify ``context`` against ``question`` and fixed ``allowed_answers``."""
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("question must be a non-empty string")
+        criteria = _normalize_criteria(allowed_answers)
+        result = await self.evaluate_async(
+            {
+                _QUESTION_KEY: JevQuestion(
+                    question_type="choice",
+                    instructions=question,
+                    criteria=criteria,
+                )
+            },
+            context,
+            model=model,
+            backend=backend,
+            attempt_lifecycle=attempt_lifecycle,
+            timeout=timeout,
+        )
+        ans = result.answers[_QUESTION_KEY]
+        assert ans.choice is not None
+        return JevClassificationResult(
+            chosen_answer=ans.choice,
+            probabilities=ans.probabilities,
+            confidence=ans.confidence,
+            usage=result.usage,
+            cost=result.cost,
+            latency_ms=result.latency_ms,
+            resolved_provider=result.resolved_provider,
+            resolved_model=result.resolved_model,
+            provider_request_id=result.provider_request_id,
         )
 
     async def _settle_failure(

@@ -349,14 +349,26 @@ async def test_google_activity_options_build_client_for_budget_and_level():
     assert isinstance(budget_client, ChatGoogleGenerativeAI)
     assert budget_client.thinking_budget == 0
     assert budget_client.include_thoughts is False
-    assert budget_client._build_thinking_config() == {
-        "thinking_budget": 0,
-        "include_thoughts": False,
-    }
+    budget_cfg = budget_client._build_thinking_config()
+    if hasattr(budget_cfg, "model_dump"):
+        # langchain-google-genai 4.6+ strips thinking_budget=0 for gemini-2.5-flash
+        # because Gemini API serves it with gemini-3.5-flash-lite (rejects budget=0).
+        budget_cfg = budget_cfg.model_dump(exclude_none=True)
+        assert budget_cfg == {"include_thoughts": False}
+    else:
+        assert budget_cfg == {
+            "thinking_budget": 0,
+            "include_thoughts": False,
+        }
 
     assert isinstance(level_client, ChatGoogleGenerativeAI)
     assert level_client.thinking_level == "low"
-    assert level_client._build_thinking_config() == {"thinking_level": "low"}
+    level_cfg = level_client._build_thinking_config()
+    if hasattr(level_cfg, "model_dump"):
+        level_val = level_cfg.model_dump(exclude_none=True)["thinking_level"]
+        assert str(level_val).upper().endswith("LOW")
+    else:
+        assert level_cfg == {"thinking_level": "low"}
 
 
 # ---------------------------------------------------------------------------
@@ -1008,3 +1020,36 @@ async def test_governed_non_streaming_call_sends_options_and_separates_cache(
         assert server.bodies[1]["output_config"] == {"effort": "low"}
     finally:
         await server.stop()
+
+
+def test_universal_tool_choice_validation_exclusion_and_normalization():
+    from agentmap.services.llm.provider_options import (
+        build_native_stream_params,
+        build_provider_option_kwargs,
+        normalize_tool_choice,
+        validate_provider_options,
+    )
+
+    for prov in ("anthropic", "openai", "openrouter", "google"):
+        assert (
+            validate_provider_options(prov, {"tool_choice": "required"}, prov) == []
+        )
+        assert "tool_choice" not in build_provider_option_kwargs(
+            prov, {"tool_choice": "required"}
+        )
+        assert "tool_choice" not in build_native_stream_params(
+            prov, {"tool_choice": "required"}
+        )
+
+    assert normalize_tool_choice("anthropic", "required") == "any"
+    assert normalize_tool_choice("anthropic", "any") == "any"
+    assert normalize_tool_choice("google", "required") == "any"
+    assert normalize_tool_choice("google", "any") == "any"
+    assert normalize_tool_choice("openai", "required") == "required"
+    assert normalize_tool_choice("openai", "any") == "required"
+    assert normalize_tool_choice("openrouter", "any") == "required"
+    for prov in ("anthropic", "openai", "google"):
+        assert normalize_tool_choice(prov, "auto") == "auto"
+        assert normalize_tool_choice(prov, "none") == "none"
+        assert normalize_tool_choice(prov, "roll_dice") == "roll_dice"
+        assert normalize_tool_choice(prov, None) is None

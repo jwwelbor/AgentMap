@@ -99,7 +99,10 @@ from agentmap.services.llm.invocation_lease import (
     dispatch_plain_sync_call,
     invoke_provider_async,
 )
-from agentmap.services.llm.provider_options import build_native_stream_params
+from agentmap.services.llm.provider_options import (
+    build_native_stream_params,
+    normalize_tool_choice,
+)
 from agentmap.services.llm.response_observer import observe_successful_receipt
 from agentmap.services.llm.stream_lifecycle import (
     close_async_stream_preserving_primary,
@@ -1182,6 +1185,7 @@ class LLMService:
         client: Any,
         tools: Optional[List[Dict[str, Any]]],
         provider: str,
+        tool_choice: Any = None,
     ) -> Any:
         """Bind REQ-F-006 tool definitions to a call-local client instance.
 
@@ -1200,6 +1204,9 @@ class LLMService:
                 f"Provider '{provider}' does not support tool calling: "
                 "resolved client exposes no bind_tools() method."
             )
+        if tool_choice is not None:
+            normalized = normalize_tool_choice(provider, tool_choice)
+            return bind_tools_fn(tools, tool_choice=normalized)
         return bind_tools_fn(tools)
 
     async def _bind_and_invoke_direct(
@@ -1211,6 +1218,7 @@ class LLMService:
         cache_system_prompt: bool,
         tools: Optional[List[Dict[str, Any]]],
         max_output_tokens: Optional[int],
+        tool_choice: Any = None,
     ) -> LLMResponse:
         """Bind tools, inject cache metadata, convert, and invoke with resilience.
 
@@ -1221,7 +1229,9 @@ class LLMService:
         real configured bound (REQ-F-003 Component Change 8) -- fallback
         tiers stay ``None``, see the ``__init__`` note.
         """
-        client = self._bind_tools_if_present(client, tools, provider)
+        client = self._bind_tools_if_present(
+            client, tools, provider, tool_choice=tool_choice
+        )
         messages = self._message_utils.inject_cache_metadata(
             messages, provider, cache_system_prompt
         )
@@ -1368,6 +1378,7 @@ class LLMService:
                 cache_system_prompt,
                 tools,
                 config.get("max_tokens"),
+                tool_choice=(config.get("options") or {}).get("tool_choice"),
             )
         except LLMResolvedCallError:
             raise  # Already wrapped by the fallback handler — tier identity intact.

@@ -433,3 +433,166 @@ def test_jev_exposed_via_di_container_and_agent_injection():
     configured = injector.configure_core_services(node, required_services={"jev"})
     assert configured == 1
     assert node.jev_service is svc
+
+
+@pytest.mark.asyncio
+async def test_jev_evaluate_async_multi_question_choice_and_noul(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from agentmap.models.jev_classification import JevQuestion
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+
+    service, requests = _make_service(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "model": "jev-latest",
+                "answers": {
+                    "route": {
+                        "type": "choice",
+                        "choice": "combat",
+                        "probabilities": {"simple": 0.1, "combat": 0.85, "complex": 0.05},
+                        "confidence": 0.82,
+                    },
+                    "needs_rule": {
+                        "type": "noul",
+                        "noul": 0.94,
+                    },
+                },
+                "usage": {"input_tokens": 1000, "output_tokens": 0},
+            },
+            headers={"x-request-id": "ts-multi-1"},
+        ),
+        log_dir=tmp_path,
+    )
+
+    res = await service.evaluate_async(
+        {
+            "route": JevQuestion(
+                question_type="choice",
+                instructions="Which route?",
+                criteria={"simple": "simple", "combat": "combat", "complex": "complex"},
+            ),
+            "needs_rule": JevQuestion(
+                question_type="noul",
+                instructions="Does this require a roll?",
+            ),
+        },
+        context={"player_action": "strike the goblin"},
+    )
+
+    assert len(requests) == 1
+    sent = json.loads(requests[0].content)
+    assert set(sent["questions"]) == {"route", "needs_rule"}
+    assert sent["questions"]["needs_rule"]["type"] == "noul"
+    assert res.answers["route"].choice == "combat"
+    assert res.answers["route"].probabilities["combat"] == pytest.approx(0.85)
+    assert res.answers["needs_rule"].noul == pytest.approx(0.94)
+    assert res.provider_request_id == "ts-multi-1"
+    assert res.cost is not None
+    assert res.cost.total_cost == Decimal("0.000500")
+
+
+@pytest.mark.asyncio
+async def test_jev_evaluate_async_refuses_bad_noul_and_missing_answer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from agentmap.models.jev_classification import JevQuestion
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+
+    svc_range, _ = _make_service(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "answers": {"needs_rule": {"type": "noul", "noul": 1.25}},
+                "usage": {"input_tokens": 100, "output_tokens": 0},
+            },
+        )
+    )
+    with pytest.raises(LLMProviderError, match="out-of-range noul"):
+        await svc_range.evaluate_async(
+            {"needs_rule": JevQuestion(question_type="noul", instructions="Roll?")},
+            context="ctx",
+        )
+
+    svc_missing, _ = _make_service(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "answers": {},
+                "usage": {"input_tokens": 100, "output_tokens": 0},
+            },
+        )
+    )
+    with pytest.raises(LLMProviderError, match="missing answer for question 'needs_rule'"):
+        await svc_missing.evaluate_async(
+            {"needs_rule": JevQuestion(question_type="noul", instructions="Roll?")},
+            context="ctx",
+        )
+
+
+@pytest.mark.asyncio
+async def test_jev_evaluate_async_settles_cancelled_under_outer_wait_for(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+    from agentmap.models.jev_classification import JevQuestion
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-secret-key")
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+
+    transport_entered = asyncio.Event()
+
+    class _HangingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            transport_entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    logging_service = MockServiceFactory.create_mock_logging_service()
+    app_config = Mock()
+    app_config.get_llm_config.side_effect = lambda provider: (
+        {} if provider == "jev" else {}
+    )
+    app_config.get_llm_pricing_config.return_value = PRICING
+
+    service = JevClassificationService(
+        app_config_service=app_config,
+        logging_service=logging_service,
+        http_transport=_HangingTransport(),
+    )
+    ledger = Ledger()
+
+    task = asyncio.create_task(
+        service.evaluate_async(
+            {
+                "route": JevQuestion(
+                    question_type="choice",
+                    instructions="Which route?",
+                    criteria={"combat": "combat", "fallback": "fallback"},
+                )
+            },
+            context="charge the goblin",
+            attempt_lifecycle=ledger,
+        )
+    )
+    await transport_entered.wait()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(task, timeout=0.05)
+
+    assert len(ledger.rows) == 1
+    pending = [k for k, v in ledger.rows.items() if v is None]
+    assert pending == []
+    outcome = ledger.rows["1"]
+    assert outcome.classification == "cancelled"
+    assert outcome.error_type == "CancelledError"
+    assert outcome.cost_usd is None
+    assert "ts-test-secret-key" not in (outcome.error_message or "")

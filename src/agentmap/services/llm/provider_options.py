@@ -75,6 +75,8 @@ _ANTHROPIC_MODEL_KWARG_OPTIONS: frozenset[str] = frozenset(
     }
 )
 
+_UNIVERSAL_BIND_OPTIONS: frozenset[str] = frozenset({"tool_choice"})
+
 _OPENAI_OPTIONS: frozenset[str] = frozenset(
     {
         "presence_penalty",
@@ -100,9 +102,13 @@ _OPENAI_OPTIONS: frozenset[str] = frozenset(
 )
 
 KNOWN_PROVIDER_OPTIONS: Mapping[str, frozenset[str]] = {
-    "anthropic": _ANTHROPIC_DIRECT_OPTIONS | _ANTHROPIC_MODEL_KWARG_OPTIONS,
-    "openai": _OPENAI_OPTIONS,
-    "openrouter": _OPENAI_OPTIONS,
+    "anthropic": (
+        _ANTHROPIC_DIRECT_OPTIONS
+        | _ANTHROPIC_MODEL_KWARG_OPTIONS
+        | _UNIVERSAL_BIND_OPTIONS
+    ),
+    "openai": _OPENAI_OPTIONS | _UNIVERSAL_BIND_OPTIONS,
+    "openrouter": _OPENAI_OPTIONS | _UNIVERSAL_BIND_OPTIONS,
     "google": frozenset(
         {
             "top_p",
@@ -119,8 +125,32 @@ KNOWN_PROVIDER_OPTIONS: Mapping[str, frozenset[str]] = {
             "thinking_level",
             "cached_content",
         }
-    ),
+    )
+    | _UNIVERSAL_BIND_OPTIONS,
 }
+
+
+def normalize_tool_choice(provider: str, tool_choice: Any) -> Any:
+    """Normalize a universal ``tool_choice`` value for ``provider``'s ``bind_tools``.
+
+    Universal string aliases:
+    - ``"required"`` / ``"any"`` -> ``"any"`` for Anthropic and Google,
+      ``"required"`` for OpenAI / OpenRouter.
+    - ``"auto"`` / ``"none"`` -> preserved lowercase across providers.
+    - Any other string (specific tool name) or provider-native mapping is
+      passed through unchanged.
+    """
+    if tool_choice is None:
+        return None
+    if not isinstance(tool_choice, str):
+        return copy.deepcopy(tool_choice)
+    canonical = canonicalize_provider(provider)
+    lowered = tool_choice.strip().lower()
+    if lowered in ("required", "any"):
+        return "any" if canonical in ("anthropic", "google") else "required"
+    if lowered in ("auto", "none"):
+        return lowered
+    return tool_choice
 
 
 def validate_provider_options(
@@ -202,7 +232,11 @@ def build_provider_option_kwargs(
     canonical = canonicalize_provider(provider)
     if canonical == "anthropic":
         return _build_anthropic_option_kwargs(options)
-    return {key: copy.deepcopy(value) for key, value in options.items()}
+    return {
+        key: copy.deepcopy(value)
+        for key, value in options.items()
+        if key not in _UNIVERSAL_BIND_OPTIONS
+    }
 
 
 def build_native_stream_params(
