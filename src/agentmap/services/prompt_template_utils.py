@@ -5,17 +5,11 @@ Template rendering, versioning, and transitive digest helpers for PromptManagerS
 import re
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
-from jinja2 import (
-    StrictUndefined,
-    TemplateError,
-    TemplateNotFound,
-    meta,
-)
+from jinja2 import TemplateError, nodes
 from jinja2.sandbox import SandboxedEnvironment
 
-from agentmap.exceptions.base_exceptions import PathTraversalError
 from agentmap.exceptions.service_exceptions import (
     PromptFormatError,
     PromptNotFoundError,
@@ -75,19 +69,6 @@ def split_template_filename(filename: str) -> Tuple[str, str]:
             return filename[: len(filename) - len(ext)], ext
     ext = suffixes[-1]
     return filename[: len(filename) - len(ext)], ext
-
-
-def extract_version_for_target(
-    requested_path: str, resolved_name: str
-) -> Optional[int]:
-    """Infer integer .v<N> version if resolved_name is a versioned sibling of requested_path."""
-    req_stem, req_ext = split_template_filename(Path(requested_path).name)
-    explicit = _EXPLICIT_VERSION_RE.match(req_stem)
-    if explicit:
-        return int(explicit.group("ver"))
-    pattern = re.compile(rf"^{re.escape(req_stem)}\.v(\d+){re.escape(req_ext)}$")
-    match = pattern.match(resolved_name)
-    return int(match.group(1)) if match else None
 
 
 def _resolve_explicit_version(
@@ -183,60 +164,37 @@ def _scan_versioned_siblings(
     return versioned
 
 
-def _resolve_canonical_dep_key(
-    env: SandboxedEnvironment, ref_name: str, current_name: str
-) -> Optional[str]:
-    """Resolve canonical relative key without reading file content when supported."""
-    resolver = getattr(env.loader, "resolve_canonical_key", None)
-    if resolver is None:
-        return None
-    try:
-        key: str = resolver(ref_name)
-        return key
-    except TemplateNotFound as exc:
-        raise PromptNotFoundError(
-            f"Referenced Jinja2 template '{ref_name}' not found "
-            f"(from '{current_name}')"
-        ) from exc
+def _extract_const_str(node: nodes.Node, current_name: str) -> str:
+    """Return string constant value or raise PromptFormatError on dynamic ref."""
+    if isinstance(node, nodes.Const) and isinstance(node.value, str):
+        return node.value
+    raise PromptFormatError(
+        f"Dynamic include/extends in '{current_name}' is not supported "
+        "for deterministic transitive hashing"
+    )
 
 
-def _fallback_canonical_key(
-    env: SandboxedEnvironment, ref_name: str, filename: Optional[str]
-) -> str:
-    """Derive a canonical relative key from loader filename when resolver is absent."""
-    searchpath = getattr(env.loader, "searchpath", None)
-    if not filename or not searchpath:
-        return ref_name
-    try:
-        return (
-            Path(filename)
-            .resolve()
-            .relative_to(Path(searchpath[0]).resolve())
-            .as_posix()
-        )
-    except ValueError:
-        return ref_name
-
-
-def _load_template_source(
-    env: SandboxedEnvironment, ref_name: str, current_name: str
-) -> Tuple[str, Optional[str]]:
-    """Load a referenced partial from env.loader, translating errors to prompt exceptions."""
-    assert env.loader is not None
-    try:
-        dep_source, filename, _ = env.loader.get_source(env, ref_name)
-        return dep_source, filename
-    except PathTraversalError:
-        raise
-    except TemplateNotFound as exc:
-        raise PromptNotFoundError(
-            f"Referenced Jinja2 template '{ref_name}' not found "
-            f"(from '{current_name}')"
-        ) from exc
-    except (TemplateError, OSError, UnicodeDecodeError) as exc:
-        raise PromptFormatError(
-            f"Error loading Jinja2 template '{ref_name}': {exc}"
-        ) from exc
+def _iter_ast_template_refs(
+    ast: nodes.Template, current_name: str
+) -> List[Tuple[List[str], bool]]:
+    """Extract (candidate_names, ignore_missing) tuples from static Jinja directives."""
+    refs: List[Tuple[List[str], bool]] = []
+    directive_types = (nodes.Include, nodes.Extends, nodes.Import, nodes.FromImport)
+    for node in ast.find_all(directive_types):
+        assert isinstance(node, directive_types)
+        tmpl = node.template
+        if isinstance(node, nodes.Include) and isinstance(
+            tmpl, (nodes.List, nodes.Tuple)
+        ):
+            candidates = [_extract_const_str(item, current_name) for item in tmpl.items]
+            refs.append((candidates, bool(node.ignore_missing)))
+        else:
+            name = _extract_const_str(tmpl, current_name)
+            ignore = (
+                bool(node.ignore_missing) if isinstance(node, nodes.Include) else False
+            )
+            refs.append(([name], ignore))
+    return refs
 
 
 def _record_dependency(
@@ -251,24 +209,47 @@ def _record_dependency(
     """Resolve and record one partial dependency; return queue entry if newly discovered."""
     if ref_name in loader_sources:
         return None
-    canonical_key = _resolve_canonical_dep_key(env, ref_name, current_name)
-    if canonical_key is not None:
-        if canonical_key == origin_name:
-            loader_sources[ref_name] = root_source
-            return None
-        if canonical_key in canonical_deps:
-            loader_sources[ref_name] = canonical_deps[canonical_key]
-            return None
-    dep_source, filename = _load_template_source(env, ref_name, current_name)
-    final_key = _fallback_canonical_key(env, ref_name, filename)
-    if final_key == origin_name:
+    from agentmap.services.prompt_resource_loader import load_template_partial
+
+    canonical_key, dep_source = load_template_partial(env, ref_name, current_name)
+    if canonical_key == origin_name:
         loader_sources[ref_name] = root_source
         return None
     loader_sources[ref_name] = dep_source
-    if final_key in canonical_deps:
+    if canonical_key in canonical_deps:
         return None
-    canonical_deps[final_key] = dep_source
+    canonical_deps[canonical_key] = dep_source
     return (ref_name, dep_source)
+
+
+def _process_ref_group(
+    env: SandboxedEnvironment,
+    candidates: List[str],
+    ignore_missing: bool,
+    current_name: str,
+    root_source: str,
+    origin_name: Optional[str],
+    canonical_deps: Dict[str, str],
+    loader_sources: Dict[str, str],
+) -> Optional[Tuple[str, str]]:
+    """Try fallback candidates in order; honor ignore_missing only for missing files."""
+    last_missing: Optional[PromptNotFoundError] = None
+    for ref_name in candidates:
+        try:
+            return _record_dependency(
+                env,
+                ref_name,
+                current_name,
+                root_source,
+                origin_name,
+                canonical_deps,
+                loader_sources,
+            )
+        except PromptNotFoundError as exc:
+            last_missing = exc
+    if last_missing is not None and not ignore_missing:
+        raise last_missing
+    return None
 
 
 def collect_template_dependencies(
@@ -280,9 +261,8 @@ def collect_template_dependencies(
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Collect canonical partial digests and exact Jinja loader sources.
 
-    Deduplication tracks canonical relative paths inside ``prompts_dir`` while
-    ``loader_sources`` preserves exact AST reference strings. Dynamic
-    include/extends expressions fail loud with ``PromptFormatError``.
+    Supports static fallback lists and ``ignore missing`` on ``{% include %}``.
+    Dynamic include/extends expressions fail loud with ``PromptFormatError``.
     """
     if env.loader is None:
         raise PromptFormatError(f"Jinja2 loader unavailable for '{prompt_ref}'")
@@ -300,15 +280,11 @@ def collect_template_dependencies(
                 f"Syntax error in Jinja2 template '{current_name}': {exc}"
             ) from exc
 
-        for ref_name in meta.find_referenced_templates(ast):
-            if ref_name is None:
-                raise PromptFormatError(
-                    f"Dynamic include/extends in '{current_name}' is not supported "
-                    "for deterministic transitive hashing"
-                )
-            next_entry = _record_dependency(
+        for candidates, ignore_missing in _iter_ast_template_refs(ast, current_name):
+            next_entry = _process_ref_group(
                 env,
-                ref_name,
+                candidates,
+                ignore_missing,
                 current_name,
                 source,
                 origin_name,

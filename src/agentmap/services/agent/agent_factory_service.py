@@ -86,6 +86,67 @@ class AgentFactoryService:
             agent_type, agent_mappings, custom_agents
         )
 
+    def _build_node_context(
+        self,
+        node: Any,
+        graph_name: str,
+        agent_type: str,
+        custom_agents: Optional[Set[str]],
+    ) -> Dict[str, Any]:
+        """Assemble agent constructor context dictionary including validation mode."""
+        context = {
+            "input_fields": getattr(node, "inputs", []),
+            "output_field": getattr(node, "output", None),
+            "description": getattr(node, "description", ""),
+            "is_custom": custom_agents and agent_type in custom_agents,
+            "graph_name": graph_name,
+        }
+        if self.app_config_service:
+            validation_config = self.app_config_service.get_output_validation_config()
+            context["output_validation"] = validation_config.get(
+                "multi_output_mode", "warn"
+            )
+            self.logger.debug(
+                f"[AgentFactoryService] Added output_validation mode: {context['output_validation']}"
+            )
+        else:
+            context["output_validation"] = "warn"
+            self.logger.debug(
+                "[AgentFactoryService] AppConfigService not available, using default output_validation: warn"
+            )
+        if hasattr(node, "context") and node.context:
+            context.update(node.context)
+        return context
+
+    def _resolve_node_tools(
+        self, node: Any, agent_type: str, bundle_tools: Optional[Dict[str, Any]]
+    ) -> Any:
+        """Select bundle tools for the node when present."""
+        if bundle_tools and node.name in bundle_tools:
+            node_tools = bundle_tools[node.name]
+            self.logger.debug(
+                f"[AgentFactoryService] Found {len(node_tools)} tools for node: {node.name}"
+            )
+            return node_tools
+        if agent_type == "tool_agent":
+            self.logger.warning(
+                f"[AgentFactoryService] ToolAgent node '{node.name}' has no tools in bundle"
+            )
+        return None
+
+    def _instantiate_agent(
+        self, agent_class: Any, constructor_args: Dict[str, Any], node_name: str
+    ) -> Any:
+        """Instantiate agent_class with chained AgentInitializationError on failure."""
+        from agentmap.exceptions import AgentInitializationError
+
+        try:
+            return agent_class(**constructor_args)
+        except Exception as e:
+            raise AgentInitializationError(
+                f"Failed to create agent instance for node '{node_name}': {e}"
+            ) from e
+
     def create_agent_instance(
         self,
         node: Any,
@@ -100,64 +161,19 @@ class AgentFactoryService:
         telemetry_service: Optional[Any] = None,
     ) -> Any:
         """Create agent instance with full instantiation and context."""
-        from agentmap.exceptions import AgentInitializationError
-
         if not hasattr(node, "agent_type") or not node.agent_type:
             raise ValueError(
                 f"Node '{node.name}' is missing required 'agent_type' attribute"
             )
-
         agent_type = node.agent_type
         self.logger.debug(
-            f"[AgentFactoryService] Creating agent instance for node: {node.name} (type: {agent_type})"
+            f"[AgentFactoryService] Creating {node.name} (type: {agent_type})"
         )
-
         agent_class = self.resolve_agent_class(
             agent_type, agent_mappings, custom_agents
         )
-
-        context = {
-            "input_fields": getattr(node, "inputs", []),
-            "output_field": getattr(node, "output", None),
-            "description": getattr(node, "description", ""),
-            "is_custom": custom_agents and agent_type in custom_agents,
-            "graph_name": graph_name,
-        }
-
-        # Add output validation mode from AppConfigService
-        if self.app_config_service:
-            validation_config = self.app_config_service.get_output_validation_config()
-            context["output_validation"] = validation_config.get(
-                "multi_output_mode", "warn"
-            )
-            self.logger.debug(
-                f"[AgentFactoryService] Added output_validation mode: {context['output_validation']}"
-            )
-        else:
-            # Fallback to default if config service not available
-            context["output_validation"] = "warn"
-            self.logger.debug(
-                "[AgentFactoryService] AppConfigService not available, using default output_validation: warn"
-            )
-
-        if hasattr(node, "context") and node.context:
-            context.update(node.context)
-
-        self.logger.debug(
-            f"[AgentFactoryService] Instantiating {agent_class.__name__} as node '{node.name}'"
-        )
-
-        node_tools = None
-        if bundle_tools and node.name in bundle_tools:
-            node_tools = bundle_tools[node.name]
-            self.logger.debug(
-                f"[AgentFactoryService] Found {len(node_tools)} tools for node: {node.name}"
-            )
-        elif agent_type == "tool_agent":
-            self.logger.warning(
-                f"[AgentFactoryService] ToolAgent node '{node.name}' has no tools in bundle"
-            )
-
+        context = self._build_node_context(node, graph_name, agent_type, custom_agents)
+        node_tools = self._resolve_node_tools(node, agent_type, bundle_tools)
         constructor_args = self._builder.build_constructor_args(
             agent_class,
             node,
@@ -169,26 +185,14 @@ class AgentFactoryService:
             logger=self.logger,
             telemetry_service=telemetry_service,
         )
-
-        try:
-            agent_instance = agent_class(**constructor_args)
-        except Exception as e:
-            raise AgentInitializationError(
-                f"Failed to create agent instance for node '{node.name}': {str(e)}"
-            ) from e
-
+        agent_instance = self._instantiate_agent(
+            agent_class, constructor_args, node.name
+        )
         if agent_class.__name__ == "OrchestratorAgent" and node_registry:
-            self.logger.debug(
-                f"[AgentFactoryService] Injecting node registry for OrchestratorAgent: {node.name}"
-            )
             agent_instance.node_registry = node_registry
             self.logger.debug(
-                f"[AgentFactoryService] Node registry injected with {len(node_registry)} nodes"
+                f"[AgentFactoryService] Injected registry ({len(node_registry)} nodes)"
             )
-
-        self.logger.debug(
-            f"[AgentFactoryService] Successfully created agent instance: {node.name}"
-        )
         return agent_instance
 
     def validate_agent_instance(self, agent_instance: Any, node: Any) -> None:

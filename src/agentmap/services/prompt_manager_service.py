@@ -23,7 +23,6 @@ from agentmap.services.prompt_resolution_helpers import (
     format_legacy_template,
     is_prompt_reference,
     parse_prompt_ref,
-    parse_yaml_ref,
     reject_version_pin,
     render_inline_jinja,
     render_with_snapshot,
@@ -41,7 +40,6 @@ from agentmap.services.prompt_resource_loader import (
 )
 from agentmap.services.prompt_template_utils import (
     collect_template_dependencies,
-    extract_version_for_target,
     normalize_version,
 )
 
@@ -70,6 +68,7 @@ class PromptManagerService:
         self.enable_cache = cfg.get("enable_cache", True)
         self.template_location = "agentmap.templates.system"
         self._cache: Dict[Tuple[str, Optional[int]], str] = {}
+        self._cache_targets: Dict[Tuple[str, Optional[int]], str] = {}
         self._jinja_env: Optional[SandboxedEnvironment] = None
         self._jinja_env_dir: Optional[Path] = None
         self._registry = self._load_registry()
@@ -102,40 +101,41 @@ class PromptManagerService:
             self.template_location, resource_path, self.logger
         )
 
-    def _lookup_resource(self, file_path: str, version: _VersionArg) -> _ResourceResult:
-        if version is None and "_find_resource" in self.__dict__:
-            path = self._find_resource(file_path)
-            if path is None:
-                return None, None
-            ver = (
-                extract_version_for_target(file_path, path.name)
-                if isinstance(path, Path)
-                else None
-            )
-            return path, ver
-        return self._find_resource_with_version(file_path, version=version)
+    def _check_cache(
+        self,
+        parsed: ParsedPromptRef,
+        cache_key: Tuple[str, Optional[int]],
+        version: _VersionArg,
+    ) -> Optional[str]:
+        if not self.enable_cache or cache_key not in self._cache:
+            return None
+        if parsed.kind == "prompt":
+            return self._cache[cache_key]
+        current_path, _ = self._find_resource_with_version(parsed.path, version=version)
+        if current_path is not None and str(current_path) == self._cache_targets.get(
+            cache_key
+        ):
+            return self._cache[cache_key]
+        return None
 
     def resolve_prompt(self, prompt_ref: str, *, version: _VersionArg = None) -> str:
-        """Resolve a prompt reference to raw text; cache keyed by (ref, norm_version)."""
-        if not prompt_ref or not isinstance(prompt_ref, str):
-            return prompt_ref
-        if not is_prompt_reference(prompt_ref):
+        """Resolve a prompt reference to raw text; revalidates file/yaml target versions."""
+        if not isinstance(prompt_ref, str):
+            return prompt_ref  # type: ignore[unreachable]
+        if not prompt_ref or not is_prompt_reference(prompt_ref):
             reject_version_pin(version, "inline prompt text")
             return prompt_ref
+        parsed = parse_prompt_ref(prompt_ref)
         norm_ver = normalize_version(version) if version is not None else None
         cache_key = (prompt_ref, norm_ver)
-        if self.enable_cache and cache_key in self._cache:
-            return self._cache[cache_key]
-        parsed = parse_prompt_ref(prompt_ref)
-        if parsed.kind == "prompt":
-            reject_version_pin(version, f"registry reference '{prompt_ref}'")
-            result = self._resolve_registry_prompt(parsed.path)
-        elif parsed.kind == "file":
-            result, _, _ = self._resolve_file_prompt(parsed.path, version=version)
-        else:
-            result, _, _ = self._resolve_yaml_prompt(prompt_ref[5:], version=version)
+        cached = self._check_cache(parsed, cache_key, version)
+        if cached is not None:
+            return cached
+        result, resolved_target, _, _ = self._resolve_raw_source(parsed, version)
         if self.enable_cache:
             self._cache[cache_key] = result
+            if resolved_target is not None:
+                self._cache_targets[cache_key] = resolved_target
         return result
 
     def _resolve_registry_prompt(self, prompt_name: str) -> str:
@@ -153,19 +153,18 @@ class PromptManagerService:
     ) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
         if not file_path:
             raise PromptFormatError("Invalid file prompt reference: empty file path")
-        path, ver = self._lookup_resource(file_path, version)
+        path, ver = self._find_resource_with_version(file_path, version=version)
         if path is None:
             self.logger.warning(f"Prompt file not found: {file_path}")
             raise PromptNotFoundError(f"Prompt file not found: '{file_path}'")
         return read_prompt_file_text(path, file_path), path, ver
 
     def _resolve_yaml_prompt(
-        self, yaml_ref: str, version: _VersionArg = None
+        self, file_path: str, key_path: str, version: _VersionArg = None
     ) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
-        file_path, key_path = parse_yaml_ref(yaml_ref, self.logger)
-        path, ver = self._lookup_resource(file_path, version)
+        path, ver = self._find_resource_with_version(file_path, version=version)
         if path is None:
-            self.logger.warning(f"YAML prompt file not found: {yaml_ref}")
+            self.logger.warning(f"YAML prompt file not found: {file_path}#{key_path}")
             raise PromptNotFoundError(f"YAML prompt file not found: '{file_path}'")
         return read_yaml_prompt_value(path, file_path, key_path, self.logger), path, ver
 
@@ -248,7 +247,7 @@ class PromptManagerService:
         """Resolve and format a prompt using sandboxed Jinja2 or legacy {var}."""
         parsed = parse_prompt_ref(prompt_ref_or_text)
         eff_format = resolve_template_format(parsed, template_format)
-        if parsed.kind == "inline" and prompt_ref_or_text:
+        if parsed.kind == "inline":
             reject_version_pin(version, "inline prompt text")
         if eff_format == "jinja2":
             if parsed.kind == "inline":
@@ -274,6 +273,7 @@ class PromptManagerService:
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._cache_targets.clear()
         self.logger.debug("Cleared prompt cache")
 
     def get_service_info(self) -> Dict[str, Any]:

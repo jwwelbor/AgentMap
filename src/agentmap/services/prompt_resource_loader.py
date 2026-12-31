@@ -43,9 +43,17 @@ def resource_exists(resource: Union[Path, Traversable]) -> bool:
 
 
 def ensure_within_dir(root_dir: Path, candidate: Path, resource_path: str) -> Path:
-    """Raise PathTraversalError if candidate resolves outside root_dir."""
-    root_resolved = root_dir.resolve()
-    resolved = candidate.resolve()
+    """Raise PathTraversalError if candidate resolves outside root_dir.
+
+    Raises PromptFormatError on symlink loops (RuntimeError from Path.resolve).
+    """
+    try:
+        root_resolved = root_dir.resolve()
+        resolved = candidate.resolve()
+    except RuntimeError as exc:
+        raise PromptFormatError(
+            f"Symlink loop resolving prompt resource: '{resource_path}'"
+        ) from exc
     if not resolved.is_relative_to(root_resolved):
         raise PathTraversalError(
             f"Path traversal not allowed for prompt resource: '{resource_path}'"
@@ -79,7 +87,7 @@ def try_get_embedded_resource(
         if spec and spec.origin:
             full_path = Path(os.path.dirname(spec.origin)) / resource_name
             return full_path if full_path.exists() else None
-    except Exception as exc:
+    except (ImportError, AttributeError, TypeError, ValueError, OSError) as exc:
         logger.debug(f"Error locating package resource '{resource_path}': {exc}")
     return None
 
@@ -90,7 +98,11 @@ def find_resource_with_version(
     version: Optional[Union[int, str]],
     try_embedded: Callable[[str], Optional[Union[Path, Traversable]]],
 ) -> Tuple[Optional[Union[Path, Traversable]], Optional[int]]:
-    """Resolve local or embedded resource with .v<N> rules and traversal checks."""
+    """Resolve local or embedded resource with .v<N> rules and traversal checks.
+
+    Explicit absolute paths (e.g. ``file:/abs/path``) are trusted caller-supplied
+    filesystem references; only relative paths are confined to ``prompts_dir``.
+    """
     path = Path(resource_path)
     if path.is_absolute():
         resolved, ver = resolve_versioned_path(path, requested_version=version)
@@ -172,21 +184,27 @@ def load_registry_data(
     find_resource: Callable[[str], Optional[Union[Path, Traversable]]],
     logger: logging.Logger,
 ) -> Dict[str, Any]:
-    """Load prompt registry from configured path or embedded system fallback."""
+    """Load prompt registry from configured path or embedded system fallback.
+
+    Falls back to embedded ``registry.yaml`` only when ``registry_path`` does not
+    exist; corrupt/unreadable configured registries return ``{}`` without masking
+    with the system registry.
+    """
     if registry_path.exists():
         try:
             with open(registry_path, "r", encoding="utf-8") as f:
                 loaded = yaml.safe_load(f)
                 return loaded if isinstance(loaded, dict) else {}
-        except Exception as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             logger.error(f"Error loading prompt registry from {registry_path}: {exc}")
+            return {}
     try:
         system_registry = find_resource("registry.yaml")
         if system_registry is not None and resource_exists(system_registry):
             with open_text_resource(system_registry) as f:
                 loaded = yaml.safe_load(f)
                 return loaded if isinstance(loaded, dict) else {}
-    except Exception as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         logger.debug(
             f"Could not load system registry (this is normal if not provided): {exc}"
         )
@@ -251,6 +269,13 @@ class ConfinedFileSystemLoader(FileSystemLoader):
         resolved, root_dir = self._resolve_confined_path(template)
         return resolved.relative_to(root_dir).as_posix()
 
+    def load_confined_partial(self, template: str) -> Tuple[str, str]:
+        """Resolve, verify confinement, and read a partial in a single path resolution."""
+        resolved, root_dir = self._resolve_confined_path(template)
+        with _open_confined_text(resolved, root_dir, template, self.encoding) as f:
+            contents = f.read()
+        return resolved.relative_to(root_dir).as_posix(), contents
+
     def get_source(
         self, environment: Environment, template: str
     ) -> Tuple[str, str, Callable[[], bool]]:
@@ -259,6 +284,50 @@ class ConfinedFileSystemLoader(FileSystemLoader):
         with _open_confined_text(resolved, root_dir, template, self.encoding) as f:
             contents = f.read()
         return contents, str(resolved), lambda: False
+
+
+def _fallback_canonical_key(
+    env: SandboxedEnvironment, ref_name: str, filename: Optional[str]
+) -> str:
+    """Derive canonical relative key from loader filename when resolver is absent."""
+    searchpath = getattr(env.loader, "searchpath", None)
+    if not filename or not searchpath:
+        return ref_name
+    try:
+        return (
+            Path(filename)
+            .resolve()
+            .relative_to(Path(searchpath[0]).resolve())
+            .as_posix()
+        )
+    except ValueError:
+        return ref_name
+
+
+def load_template_partial(
+    env: SandboxedEnvironment, ref_name: str, current_name: str
+) -> Tuple[str, str]:
+    """Load a Jinja2 partial via single-stat confined loader or generic loader fallback."""
+    from jinja2 import TemplateError
+
+    assert env.loader is not None
+    single_loader = getattr(env.loader, "load_confined_partial", None)
+    try:
+        if single_loader is not None:
+            key, source = single_loader(ref_name)
+            return str(key), str(source)
+        dep_source, filename, _ = env.loader.get_source(env, ref_name)
+        return _fallback_canonical_key(env, ref_name, filename), dep_source
+    except PathTraversalError:
+        raise
+    except TemplateNotFound as exc:
+        raise PromptNotFoundError(
+            f"Referenced Jinja2 template '{ref_name}' not found (from '{current_name}')"
+        ) from exc
+    except (TemplateError, OSError, UnicodeDecodeError) as exc:
+        raise PromptFormatError(
+            f"Error loading Jinja2 template '{ref_name}': {exc}"
+        ) from exc
 
 
 def create_jinja_env(prompts_dir: Path) -> SandboxedEnvironment:

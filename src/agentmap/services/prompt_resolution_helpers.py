@@ -3,6 +3,7 @@
 import hashlib
 import logging
 from dataclasses import dataclass
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any, Callable, Dict, Literal, Optional, Tuple, Union
 
@@ -27,6 +28,13 @@ from agentmap.services.prompt_template_utils import (
     is_jinja_file,
     is_jinja_yaml_file,
 )
+from agentmap.services.protocols.service_protocols import PromptManagerServiceProtocol
+
+ResourceObj = Union[Path, Traversable]
+VersionArg = Optional[Union[int, str]]
+CollectDepsFn = Callable[
+    [SandboxedEnvironment, str], Tuple[Dict[str, str], Dict[str, str]]
+]
 
 _ROOT_TEMPLATE_KEY = "\x00__root__"
 
@@ -128,8 +136,18 @@ def is_prompt_reference(value: str) -> bool:
     return value.startswith(KNOWN_PREFIXES)
 
 
+def _split_yaml_body(yaml_ref: str) -> Tuple[str, str]:
+    """Validate and split a '<file_path>#<key.path>' YAML prompt reference once."""
+    if "#" not in yaml_ref:
+        raise PromptFormatError(f"Invalid YAML reference (missing #key): '{yaml_ref}'")
+    file_path, key_path = yaml_ref.split("#", 1)
+    if not file_path or not key_path or any(not k for k in key_path.split(".")):
+        raise PromptFormatError(f"Invalid YAML prompt reference: '{yaml_ref}'")
+    return file_path, key_path
+
+
 def parse_prompt_ref(prompt_ref: str) -> ParsedPromptRef:
-    """Parse a prompt reference once into kind, path, key_path, and default_format."""
+    """Parse and validate a prompt reference once into kind, path, key_path, and format."""
     if prompt_ref.startswith("prompt:"):
         return ParsedPromptRef(kind="prompt", raw_ref=prompt_ref, path=prompt_ref[7:])
     if prompt_ref.startswith("file:"):
@@ -137,12 +155,9 @@ def parse_prompt_ref(prompt_ref: str) -> ParsedPromptRef:
         fmt = "jinja2" if is_jinja_file(file_part) else "format"
         return ParsedPromptRef("file", prompt_ref, file_part, default_format=fmt)
     if prompt_ref.startswith("yaml:"):
-        body = prompt_ref[5:]
-        if "#" in body:
-            file_part, key_part = body.split("#", 1)
-            fmt = "jinja2" if is_jinja_yaml_file(file_part) else "format"
-            return ParsedPromptRef("yaml", prompt_ref, file_part, key_part, fmt)
-        return ParsedPromptRef(kind="yaml", raw_ref=prompt_ref, path=body)
+        file_part, key_part = _split_yaml_body(prompt_ref[5:])
+        fmt = "jinja2" if is_jinja_yaml_file(file_part) else "format"
+        return ParsedPromptRef("yaml", prompt_ref, file_part, key_part, fmt)
     return ParsedPromptRef(kind="inline", raw_ref=prompt_ref, path=prompt_ref)
 
 
@@ -176,18 +191,7 @@ def relative_template_name(
         return None
 
 
-def parse_yaml_ref(yaml_ref: str, logger: logging.Logger) -> Tuple[str, str]:
-    """Validate and split a '<file_path>#<key.path>' YAML prompt reference."""
-    if "#" not in yaml_ref:
-        logger.warning(f"Invalid YAML prompt reference (missing #key): {yaml_ref}")
-        raise PromptFormatError(f"Invalid YAML reference (missing #key): '{yaml_ref}'")
-    file_path, key_path = yaml_ref.split("#", 1)
-    if not file_path or not key_path or any(not k for k in key_path.split(".")):
-        raise PromptFormatError(f"Invalid YAML prompt reference: '{yaml_ref}'")
-    return file_path, key_path
-
-
-def reject_version_pin(version: Optional[Union[int, str]], target_desc: str) -> None:
+def reject_version_pin(version: VersionArg, target_desc: str) -> None:
     """Raise PromptFormatError if a version pin was supplied for an unversionable target."""
     if version is not None:
         raise PromptFormatError(f"Version pinning is not supported for {target_desc}")
@@ -195,11 +199,13 @@ def reject_version_pin(version: Optional[Union[int, str]], target_desc: str) -> 
 
 def resolve_raw_prompt_source(
     parsed: ParsedPromptRef,
-    version: Optional[Union[int, str]],
+    version: VersionArg,
     prompts_dir: Path,
     resolve_registry: Callable[[str], str],
-    resolve_file: Callable[..., Tuple[str, Any, Optional[int]]],
-    resolve_yaml: Callable[..., Tuple[str, Any, Optional[int]]],
+    resolve_file: Callable[[str, VersionArg], Tuple[str, ResourceObj, Optional[int]]],
+    resolve_yaml: Callable[
+        [str, str, VersionArg], Tuple[str, ResourceObj, Optional[int]]
+    ],
 ) -> Tuple[str, Optional[str], Optional[int], str]:
     """Resolve raw content, source_path, version, and root_key for a parsed reference."""
     if parsed.kind == "prompt":
@@ -210,10 +216,11 @@ def resolve_raw_prompt_source(
         src = str(path_obj)
         return content, src, ver, relative_template_name(prompts_dir, src) or src
     if parsed.kind == "yaml":
-        content, path_obj, ver = resolve_yaml(parsed.raw_ref[5:], version)
+        key_path = parsed.key_path or ""
+        content, path_obj, ver = resolve_yaml(parsed.path, key_path, version)
         src = str(path_obj)
         rel = relative_template_name(prompts_dir, src) or src
-        return content, src, ver, f"{rel}#{parsed.key_path}"
+        return content, src, ver, f"{rel}#{key_path}"
     reject_version_pin(version, "inline prompt text")
     return parsed.raw_ref, None, None, "<inline>"
 
@@ -228,7 +235,7 @@ def build_prompt_snapshot(
     ver: Optional[int],
     root_key: str,
     prompts_dir: Path,
-    get_jinja_env: Callable[[], Any],
+    get_jinja_env: Callable[[], SandboxedEnvironment],
     collect_deps: Callable[..., Tuple[Dict[str, str], Dict[str, str]]],
 ) -> Tuple[PromptInfo, Dict[str, str]]:
     """Build PromptInfo with transitive SHA-256 digest and exact loader source map."""
@@ -264,13 +271,13 @@ def format_legacy_template(
         return PromptTemplate(
             template=prompt_text, input_variables=list(values.keys())
         ).format(**values)
-    except Exception as exc:
+    except (ImportError, KeyError, ValueError, IndexError) as exc:
         logger.warning(
             f"Error using LangChain PromptTemplate: {exc}, falling back to standard formatting"
         )
         try:
             return prompt_text.format(**values)
-        except Exception as exc2:
+        except (KeyError, ValueError, IndexError) as exc2:
             logger.error(f"Error formatting prompt with standard formatting: {exc2}")
             result = prompt_text
             for key, value in values.items():
@@ -296,7 +303,7 @@ def render_with_snapshot(
 
 
 def render_inline_jinja(
-    jinja_env: Any,
+    jinja_env: SandboxedEnvironment,
     text: str,
     values: Dict[str, Any],
     collect_deps: Callable[..., Tuple[Dict[str, str], Dict[str, str]]],
@@ -312,7 +319,7 @@ def render_inline_jinja(
 
 
 def execute_formatted_prompt_fallback(
-    prompt_manager: Any,
+    prompt_manager: PromptManagerServiceProtocol,
     primary_prompt: Optional[str],
     template_file: str,
     default_template: str,
