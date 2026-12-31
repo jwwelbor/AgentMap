@@ -5,7 +5,11 @@ from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
 
 import agentmap.services.prompt_manager_service as pms_mod
-from agentmap.exceptions import PromptFormatError, PromptResolutionError
+from agentmap.exceptions import (
+    PromptFormatError,
+    PromptNotFoundError,
+    PromptResolutionError,
+)
 from agentmap.services.prompt_manager_service import (
     PromptManagerService,
     format_prompt,
@@ -37,17 +41,19 @@ class TestPromptManagerGlobalsAndErrors(unittest.TestCase):
             )
 
     def test_get_prompt_manager_singleton_behavior(self):
-        with patch(
-            "agentmap.services.prompt_manager_service.PromptManagerService"
-        ) as mock_cls:
-            mock_instance = Mock(spec=PromptManagerService)
-            mock_cls.return_value = mock_instance
+        mock_container = Mock()
+        mock_instance = Mock(spec=PromptManagerService)
+        mock_container.prompt_manager_service.return_value = mock_instance
+        with (patch("agentmap.runtime.runtime_manager.RuntimeManager") as mock_rm,):
+            mock_rm.is_initialized.return_value = True
+            mock_rm.get_container.return_value = mock_container
             pms_mod._prompt_manager = None
             m1 = get_prompt_manager()
             m2 = get_prompt_manager()
             self.assertIs(m1, m2)
             self.assertIs(m1, mock_instance)
-            mock_cls.assert_called_once()
+            mock_rm.get_container.assert_called_once()
+            mock_container.prompt_manager_service.assert_called_once()
 
     def test_global_resolve_and_format_helpers(self):
         self.assertEqual(resolve_prompt("Plain text"), "Plain text")
@@ -83,13 +89,20 @@ class TestPromptManagerGlobalsAndErrors(unittest.TestCase):
             )
 
             mock_manager.format_prompt.side_effect = [
-                PromptResolutionError("Primary failed"),
+                PromptNotFoundError("Primary missing"),
                 "Fallback formatted",
             ]
             result2 = get_formatted_prompt(
                 "Primary template", "fallback.txt", "Default", values, mock_logger
             )
             self.assertEqual(result2, "Fallback formatted")
+
+            # PromptFormatError / PromptVersionError must propagate instead of falling back.
+            mock_manager.format_prompt.side_effect = PromptFormatError("Sandbox error")
+            with self.assertRaises(PromptFormatError):
+                get_formatted_prompt(
+                    "Primary template", "fallback.txt", "Default", values, mock_logger
+                )
 
     def test_resolve_prompt_unreadable_file_raises_prompt_format_error(self):
         with (
@@ -113,7 +126,10 @@ class TestPromptManagerGlobalsAndErrors(unittest.TestCase):
                 "_find_resource_with_version",
                 return_value=(Path("test.yaml"), None),
             ),
-            patch("builtins.open", new_callable=mock_open),
+            patch(
+                "agentmap.services.prompt_resource_loader.open_prompt_stream",
+                mock_open(read_data="ignored"),
+            ),
             patch("yaml.safe_load", return_value=yaml_content),
         ):
             with self.assertRaises(PromptFormatError) as ctx:

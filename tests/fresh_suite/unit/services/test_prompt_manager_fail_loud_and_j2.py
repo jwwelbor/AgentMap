@@ -281,11 +281,11 @@ class TestPromptManagerFailLoudAndJ2(unittest.TestCase):
         with self.assertRaises(PathTraversalError):
             self.service.resolve_prompt("file:escape_link.txt")
 
-        # Include traversal inside .j2 is also blocked by FileSystemLoader.
+        # Include traversal inside .j2 is also blocked by ConfinedFileSystemLoader.
         (self.prompts_dir / "traversal.md.j2").write_text(
             "{% include '../secret.txt' %}", encoding="utf-8"
         )
-        with self.assertRaises(PromptResolutionError):
+        with self.assertRaises(PathTraversalError):
             self.service.format_prompt("file:traversal.md.j2", {})
 
         # Explicit absolute paths remain supported.

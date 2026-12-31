@@ -48,16 +48,21 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
             self.service.resolve_prompt("prompt:nonexistent")
         self.assertIn("nonexistent", str(ctx.exception))
 
-    @patch("builtins.open", new_callable=mock_open, read_data="File prompt content")
-    def test_resolve_prompt_file_reference(self, mock_file):
-        with patch.object(
-            self.service,
-            "_find_resource_with_version",
-            return_value=(Path("test_prompt.txt"), None),
+    def test_resolve_prompt_file_reference(self):
+        with (
+            patch.object(
+                self.service,
+                "_find_resource_with_version",
+                return_value=(Path("test_prompt.txt"), None),
+            ),
+            patch(
+                "agentmap.services.prompt_resource_loader.open_prompt_stream",
+                mock_open(read_data="File prompt content"),
+            ) as mock_stream,
         ):
             result = self.service.resolve_prompt("file:test_prompt.txt")
         self.assertEqual(result, "File prompt content")
-        mock_file.assert_called_once()
+        mock_stream.assert_called_once()
 
     def test_resolve_prompt_file_reference_not_found(self):
         with patch.object(
@@ -67,19 +72,24 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
                 self.service.resolve_prompt("file:missing.txt")
         self.assertIn("missing.txt", str(ctx.exception))
 
-    @patch("builtins.open", new_callable=mock_open)
     @patch("yaml.safe_load")
-    def test_resolve_prompt_yaml_reference(self, mock_yaml_load, _mock_file):
+    def test_resolve_prompt_yaml_reference(self, mock_yaml_load):
         mock_yaml_load.return_value = {
             "prompts": {
                 "greeting": "Hello from YAML!",
                 "nested": {"deep": "Deep YAML value"},
             }
         }
-        with patch.object(
-            self.service,
-            "_find_resource_with_version",
-            return_value=(Path("test.yaml"), None),
+        with (
+            patch.object(
+                self.service,
+                "_find_resource_with_version",
+                return_value=(Path("test.yaml"), None),
+            ),
+            patch(
+                "agentmap.services.prompt_resource_loader.open_prompt_stream",
+                mock_open(read_data="ignored"),
+            ),
         ):
             self.assertEqual(
                 self.service.resolve_prompt("yaml:test.yaml#prompts.greeting"),
@@ -90,16 +100,19 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
                 "Deep YAML value",
             )
 
-    @patch("builtins.open", new_callable=mock_open)
     @patch("yaml.safe_load")
-    def test_resolve_prompt_yaml_reference_key_not_found(
-        self, mock_yaml_load, _mock_file
-    ):
+    def test_resolve_prompt_yaml_reference_key_not_found(self, mock_yaml_load):
         mock_yaml_load.return_value = {"existing": "value"}
-        with patch.object(
-            self.service,
-            "_find_resource_with_version",
-            return_value=(Path("test.yaml"), None),
+        with (
+            patch.object(
+                self.service,
+                "_find_resource_with_version",
+                return_value=(Path("test.yaml"), None),
+            ),
+            patch(
+                "agentmap.services.prompt_resource_loader.open_prompt_stream",
+                mock_open(read_data="ignored"),
+            ),
         ):
             with self.assertRaises(PromptNotFoundError) as ctx:
                 self.service.resolve_prompt("yaml:test.yaml#missing.key")
@@ -148,6 +161,7 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
         mock_cls.assert_called_once_with(
             template=template, input_variables=["name", "count"]
         )
+        mock_cls.return_value.format.assert_called_once_with(**values)
 
     def test_format_prompt_fallbacks(self):
         with patch(

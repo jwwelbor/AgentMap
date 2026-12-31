@@ -8,9 +8,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Literal, Optional, Tuple, Union
 
 from jinja2 import (
-    BaseLoader,
-    DictLoader,
-    StrictUndefined,
     TemplateError,
     TemplateNotFound,
     TemplateRuntimeError,
@@ -24,6 +21,7 @@ from agentmap.exceptions.service_exceptions import (
     PromptResolutionError,
 )
 from agentmap.models.prompt_models import PromptInfo
+from agentmap.services.prompt_confinement import create_snapshot_jinja_env
 from agentmap.services.prompt_template_utils import (
     is_jinja_file,
     is_jinja_yaml_file,
@@ -32,27 +30,9 @@ from agentmap.services.protocols.service_protocols import PromptManagerServicePr
 
 ResourceObj = Union[Path, Traversable]
 VersionArg = Optional[Union[int, str]]
-CollectDepsFn = Callable[
-    [SandboxedEnvironment, str], Tuple[Dict[str, str], Dict[str, str]]
-]
+LoadPartialFn = Callable[[SandboxedEnvironment, str, str], Tuple[str, str]]
 
 _ROOT_TEMPLATE_KEY = "\x00__root__"
-
-
-def build_sandbox_env(loader: BaseLoader) -> SandboxedEnvironment:
-    """Create a sandboxed Jinja2 environment with strict undefined handling."""
-    return SandboxedEnvironment(
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-        loader=loader,
-        autoescape=False,
-    )
-
-
-def create_snapshot_jinja_env(sources: Dict[str, str]) -> SandboxedEnvironment:
-    """Create a sandboxed Jinja2 environment backed strictly by an in-memory snapshot."""
-    return build_sandbox_env(DictLoader(sources))
 
 
 def compute_prompt_digest(
@@ -87,7 +67,7 @@ def render_jinja_template(
     snapshot[_ROOT_TEMPLATE_KEY] = source
     env = create_snapshot_jinja_env(snapshot)
     try:
-        return env.get_template(_ROOT_TEMPLATE_KEY).render(**values)
+        return env.get_template(_ROOT_TEMPLATE_KEY).render(values)
     except TemplateNotFound as exc:
         raise PromptNotFoundError(
             f"Template not found while rendering '{prompt_ref}': {exc}"
@@ -161,9 +141,22 @@ def parse_prompt_ref(prompt_ref: str) -> ParsedPromptRef:
     return ParsedPromptRef(kind="inline", raw_ref=prompt_ref, path=prompt_ref)
 
 
-def is_jinja_reference(prompt_ref: str) -> bool:
-    """Return True if a prompt reference defaults to Jinja2 template rendering."""
-    return parse_prompt_ref(prompt_ref).default_format == "jinja2"
+def is_jinja_reference(prompt_ref: object) -> bool:
+    """Return True if a prompt reference defaults to Jinja2 template rendering.
+
+    Non-raising predicate: plain text starting with 'yaml:' without '#' returns False.
+    """
+    if not isinstance(prompt_ref, str):
+        return False
+    if prompt_ref.startswith("file:"):
+        return is_jinja_file(prompt_ref[5:])
+    if prompt_ref.startswith("yaml:"):
+        body = prompt_ref[5:]
+        if "#" not in body:
+            return False
+        file_part, key_part = body.split("#", 1)
+        return bool(file_part and key_part and is_jinja_yaml_file(file_part))
+    return False
 
 
 def resolve_template_format(
@@ -340,7 +333,7 @@ def execute_formatted_prompt_fallback(
         try:
             logger.debug(f"[{context_name}] Using {desc}")
             return str(prompt_manager.format_prompt(prompt_option, values))
-        except (PromptResolutionError, KeyError, ValueError) as exc:
+        except (PromptNotFoundError, KeyError, ValueError) as exc:
             last_error = exc
             logger.warning(f"[{context_name}] Failed to use {desc}: {exc}")
     message = f"[{context_name}] All prompt formatting methods failed"

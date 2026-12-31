@@ -46,6 +46,14 @@ class TestPromptManagerDIIntegration(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        from agentmap.runtime.runtime_manager import RuntimeManager
+
+        prev_init = RuntimeManager._is_initialized
+        prev_container = RuntimeManager._container
+        prev_cfg = RuntimeManager._runtime_config_file
+        self.addCleanup(setattr, RuntimeManager, "_is_initialized", prev_init)
+        self.addCleanup(setattr, RuntimeManager, "_container", prev_container)
+        self.addCleanup(setattr, RuntimeManager, "_runtime_config_file", prev_cfg)
         self.container = initialize_di(str(self.config_path))
         self.service: PromptManagerService = self.container.prompt_manager_service()
 

@@ -100,7 +100,7 @@ class TestPromptManagerSecurityAndEdges(unittest.TestCase):
             "{% include 'part.j2' %}", encoding="utf-8"
         )
         with patch(
-            "agentmap.services.prompt_resource_loader.os.open",
+            "agentmap.services.prompt_confinement.os.open",
             side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
         ):
             with self.assertRaises(PathTraversalError):

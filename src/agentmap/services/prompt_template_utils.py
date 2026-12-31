@@ -5,7 +5,7 @@ Template rendering, versioning, and transitive digest helpers for PromptManagerS
 import re
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from jinja2 import TemplateError, nodes
 from jinja2.sandbox import SandboxedEnvironment
@@ -16,9 +16,9 @@ from agentmap.exceptions.service_exceptions import (
     PromptVersionError,
 )
 
-_EXPLICIT_VERSION_RE = re.compile(r"^(?P<base>.+)\.v(?P<ver>\d+)$")
-_VERSION_SUFFIX_RE = re.compile(r"^\.v\d+$")
-_VERSION_STRING_RE = re.compile(r"^v?(\d+)$")
+_EXPLICIT_VERSION_RE = re.compile(r"^(?P<base>.+)\.v(?P<ver>\d+)$", re.ASCII)
+_VERSION_SUFFIX_RE = re.compile(r"^\.v\d+$", re.ASCII)
+_VERSION_STRING_RE = re.compile(r"^v?(\d+)$", re.ASCII)
 _JINJA_YAML_SUFFIXES = (".j2.yaml", ".j2.yml")
 
 
@@ -147,11 +147,19 @@ def _scan_versioned_siblings(
     if not directory.is_dir():
         return versioned
 
-    pattern = re.compile(rf"^{re.escape(stem)}\.v(\d+){re.escape(ext)}$")
+    pattern = re.compile(rf"^{re.escape(stem)}\.v(\d+){re.escape(ext)}$", re.ASCII)
     matches = []
     for entry in directory.iterdir():
         match = pattern.match(entry.name)
-        if match and entry.is_file():
+        if not match:
+            continue
+        try:
+            entry.resolve()
+        except RuntimeError as exc:
+            raise PromptFormatError(
+                f"Symlink loop resolving prompt resource: '{entry.name}'"
+            ) from exc
+        if entry.is_file():
             matches.append((int(match.group(1)), entry.name, entry))
 
     for ver, _, entry in sorted(matches, key=lambda item: (item[0], item[1])):
@@ -205,13 +213,12 @@ def _record_dependency(
     origin_name: Optional[str],
     canonical_deps: Dict[str, str],
     loader_sources: Dict[str, str],
+    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
 ) -> Optional[Tuple[str, str]]:
     """Resolve and record one partial dependency; return queue entry if newly discovered."""
     if ref_name in loader_sources:
         return None
-    from agentmap.services.prompt_resource_loader import load_template_partial
-
-    canonical_key, dep_source = load_template_partial(env, ref_name, current_name)
+    canonical_key, dep_source = load_partial(env, ref_name, current_name)
     if canonical_key == origin_name:
         loader_sources[ref_name] = root_source
         return None
@@ -231,6 +238,7 @@ def _process_ref_group(
     origin_name: Optional[str],
     canonical_deps: Dict[str, str],
     loader_sources: Dict[str, str],
+    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
 ) -> Optional[Tuple[str, str]]:
     """Try fallback candidates in order; honor ignore_missing only for missing files."""
     last_missing: Optional[PromptNotFoundError] = None
@@ -244,6 +252,7 @@ def _process_ref_group(
                 origin_name,
                 canonical_deps,
                 loader_sources,
+                load_partial,
             )
         except PromptNotFoundError as exc:
             last_missing = exc
@@ -258,6 +267,7 @@ def collect_template_dependencies(
     *,
     prompt_ref: str,
     origin_name: Optional[str] = None,
+    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Collect canonical partial digests and exact Jinja loader sources.
 
@@ -290,6 +300,7 @@ def collect_template_dependencies(
                 origin_name,
                 canonical_deps,
                 loader_sources,
+                load_partial,
             )
             if next_entry is not None:
                 queue.append(next_entry)

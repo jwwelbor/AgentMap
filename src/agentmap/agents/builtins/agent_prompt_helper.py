@@ -13,27 +13,25 @@ def resolve_agent_prompt(
 ) -> str:
     """Resolve an agent prompt via PromptManagerService, failing loud on .j2 issues.
 
-    Validates Jinja2 partial/syntax/confinement metadata at initialization when
-    the injected service provides ``resolve_prompt_info``.
+    Resolves Jinja2 references once via ``resolve_prompt_info`` when available so
+    missing partials, syntax errors, and confinement checks fail at init without
+    double I/O or caching raw invalid templates. Leaves unresolved prompts intact
+    when ``prompt_manager_service`` is ``None`` to support post-construction
+    ``PromptCapableAgent.configure_prompt_service()`` injection.
     """
     if not prompt:
         return ""
-    if prompt_manager_service is not None:
-        resolved: str = str(prompt_manager_service.resolve_prompt(prompt))
-        if is_jinja_reference(prompt) and hasattr(
-            prompt_manager_service, "resolve_prompt_info"
-        ):
-            prompt_manager_service.resolve_prompt_info(prompt)
-        if resolved != prompt:
-            log_debug(
-                f"Resolved prompt reference '{prompt}' to {len(resolved)} characters"
-            )
-        return resolved
-    if is_jinja_reference(prompt):
-        raise PromptFormatError(
-            f"Jinja2 prompt reference '{prompt}' requires PromptManagerService"
-        )
-    return prompt
+    if prompt_manager_service is None:
+        return prompt
+    if is_jinja_reference(prompt) and hasattr(
+        prompt_manager_service, "resolve_prompt_info"
+    ):
+        resolved: str = str(prompt_manager_service.resolve_prompt_info(prompt).content)
+    else:
+        resolved = str(prompt_manager_service.resolve_prompt(prompt))
+    if resolved != prompt:
+        log_debug(f"Resolved prompt reference '{prompt}' to {len(resolved)} characters")
+    return resolved
 
 
 def render_agent_system_prompt(
@@ -43,11 +41,12 @@ def render_agent_system_prompt(
     prompt_manager_service: Optional[Any],
 ) -> str:
     """Render .j2 / *.j2.yaml system prompts with runtime inputs; keep raw text otherwise."""
-    if (
-        prompt
-        and is_jinja_reference(prompt)
-        and prompt_manager_service is not None
-        and hasattr(prompt_manager_service, "format_prompt")
+    if not prompt or not is_jinja_reference(prompt):
+        return resolved_prompt
+    if prompt_manager_service is None or not hasattr(
+        prompt_manager_service, "format_prompt"
     ):
-        return str(prompt_manager_service.format_prompt(prompt, inputs))
-    return resolved_prompt
+        raise PromptFormatError(
+            f"Jinja2 prompt reference '{prompt}' requires PromptManagerService"
+        )
+    return str(prompt_manager_service.format_prompt(prompt, inputs))

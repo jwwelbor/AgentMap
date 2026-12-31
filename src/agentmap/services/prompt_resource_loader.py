@@ -1,26 +1,24 @@
-"""Filesystem, path-traversal, embedded-resource, and YAML/file I/O helpers for prompts."""
+"""Filesystem, embedded-resource, and YAML/file I/O helpers for prompts."""
 
-import errno
 import importlib.resources
 import importlib.util
 import logging
 import os
-import stat
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import IO, Any, Callable, Dict, Optional, Tuple, Union
 
 import yaml
-from jinja2 import Environment, FileSystemLoader, TemplateNotFound
-from jinja2.loaders import split_template_path
-from jinja2.sandbox import SandboxedEnvironment
 
-from agentmap.exceptions.base_exceptions import PathTraversalError
 from agentmap.exceptions.service_exceptions import (
     PromptFormatError,
     PromptNotFoundError,
 )
-from agentmap.services.prompt_resolution_helpers import build_sandbox_env
+from agentmap.services.prompt_confinement import (
+    ensure_within_dir,
+    open_prompt_stream,
+    resolve_local_path,
+)
 from agentmap.services.prompt_template_utils import (
     is_jinja_file,
     normalize_version,
@@ -32,38 +30,12 @@ SCALAR_TYPES = (str, int, float, bool)
 
 def open_text_resource(resource: Union[Path, Traversable]) -> IO[str]:
     """Open filesystem paths and importlib resources as UTF-8 text streams."""
-    if isinstance(resource, Path):
-        return open(resource, "r", encoding="utf-8")
-    return resource.open("r", encoding="utf-8")
+    return open_prompt_stream(resource, str(resource), confinement_root=None)
 
 
 def resource_exists(resource: Union[Path, Traversable]) -> bool:
     """Check existence for filesystem paths and importlib resources."""
     return resource.exists() if isinstance(resource, Path) else resource.is_file()
-
-
-def ensure_within_dir(root_dir: Path, candidate: Path, resource_path: str) -> Path:
-    """Raise PathTraversalError if candidate resolves outside root_dir.
-
-    Raises PromptFormatError on symlink loops (RuntimeError from Path.resolve).
-    """
-    try:
-        root_resolved = root_dir.resolve()
-        resolved = candidate.resolve()
-    except RuntimeError as exc:
-        raise PromptFormatError(
-            f"Symlink loop resolving prompt resource: '{resource_path}'"
-        ) from exc
-    if not resolved.is_relative_to(root_resolved):
-        raise PathTraversalError(
-            f"Path traversal not allowed for prompt resource: '{resource_path}'"
-        )
-    return resolved
-
-
-def resolve_local_path(prompts_dir: Path, resource_path: str) -> Path:
-    """Resolve a relative prompt resource path inside prompts_dir, blocking escapes."""
-    return ensure_within_dir(prompts_dir, prompts_dir / resource_path, resource_path)
 
 
 def try_get_embedded_resource(
@@ -103,6 +75,10 @@ def find_resource_with_version(
     Explicit absolute paths (e.g. ``file:/abs/path``) are trusted caller-supplied
     filesystem references; only relative paths are confined to ``prompts_dir``.
     """
+    if "\x00" in resource_path:
+        raise PromptFormatError(
+            f"Invalid prompt path containing NUL byte: '{resource_path!r}'"
+        )
     path = Path(resource_path)
     if path.is_absolute():
         resolved, ver = resolve_versioned_path(path, requested_version=version)
@@ -123,10 +99,14 @@ def find_resource_with_version(
     return embedded, None
 
 
-def read_prompt_file_text(path: Union[Path, Traversable], file_path: str) -> str:
+def read_prompt_file_text(
+    path: Union[Path, Traversable],
+    file_path: str,
+    confinement_root: Optional[Path] = None,
+) -> str:
     """Read a prompt file as UTF-8, preserving whitespace for .j2 files."""
     try:
-        with open_text_resource(path) as f:
+        with open_prompt_stream(path, file_path, confinement_root) as f:
             raw = f.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise PromptFormatError(
@@ -166,10 +146,11 @@ def read_yaml_prompt_value(
     file_path: str,
     key_path: str,
     logger: logging.Logger,
+    confinement_root: Optional[Path] = None,
 ) -> str:
     """Load a YAML file and return the validated scalar value at key_path."""
     try:
-        with open_text_resource(path) as f:
+        with open_prompt_stream(path, file_path, confinement_root) as f:
             data = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise PromptFormatError(
@@ -211,125 +192,106 @@ def load_registry_data(
     return {}
 
 
-def _verify_fd_within_dir(fd: int, root_dir: Path, resource_path: str) -> None:
-    """Ensure an open file descriptor refers to a regular file inside root_dir."""
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        raise PathTraversalError(
-            f"Prompt resource is not a regular file: '{resource_path}'"
-        )
-    proc_fd = Path(f"/proc/self/fd/{fd}")
-    if proc_fd.exists() and not proc_fd.resolve().is_relative_to(root_dir):
-        raise PathTraversalError(
-            f"Path traversal not allowed for prompt resource: '{resource_path}'"
-        )
-
-
-def _open_confined_text(
-    resolved: Path, root_dir: Path, resource_path: str, encoding: str
-) -> IO[str]:
-    """Open a resolved regular file without following post-resolve symlink swaps."""
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    if nofollow is None:
-        return open(resolved, "r", encoding=encoding)
-    try:
-        fd = os.open(resolved, os.O_RDONLY | nofollow)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise PathTraversalError(
-                f"Symlink swap blocked for prompt resource: '{resource_path}'"
-            ) from exc
-        raise
-    try:
-        _verify_fd_within_dir(fd, root_dir, resource_path)
-    except BaseException:
-        os.close(fd)
-        raise
-    return os.fdopen(fd, "r", encoding=encoding)
-
-
-class ConfinedFileSystemLoader(FileSystemLoader):
-    """FileSystemLoader confined to its root directory against symlink escapes."""
-
-    def _resolve_confined_path(self, template: str) -> Tuple[Path, Path]:
-        if "\x00" in template:
-            raise TemplateNotFound(template)
-        pieces = split_template_path(template)
-        if not pieces:
-            raise TemplateNotFound(template)
-        for base in self.searchpath:
-            root_dir = Path(base).resolve()
-            candidate = root_dir.joinpath(*pieces)
-            resolved = ensure_within_dir(root_dir, candidate, template)
-            if resolved.is_file():
-                return resolved, root_dir
-        raise TemplateNotFound(template)
-
-    def resolve_canonical_key(self, template: str) -> str:
-        """Return canonical POSIX relative path inside searchpath after confinement check."""
-        resolved, root_dir = self._resolve_confined_path(template)
-        return resolved.relative_to(root_dir).as_posix()
-
-    def load_confined_partial(self, template: str) -> Tuple[str, str]:
-        """Resolve, verify confinement, and read a partial in a single path resolution."""
-        resolved, root_dir = self._resolve_confined_path(template)
-        with _open_confined_text(resolved, root_dir, template, self.encoding) as f:
-            contents = f.read()
-        return resolved.relative_to(root_dir).as_posix(), contents
-
-    def get_source(
-        self, environment: Environment, template: str
-    ) -> Tuple[str, str, Callable[[], bool]]:
-        """Load source strictly from within searchpath using no-follow file opens."""
-        resolved, root_dir = self._resolve_confined_path(template)
-        with _open_confined_text(resolved, root_dir, template, self.encoding) as f:
-            contents = f.read()
-        return contents, str(resolved), lambda: False
-
-
-def _fallback_canonical_key(
-    env: SandboxedEnvironment, ref_name: str, filename: Optional[str]
+def resolve_registry_prompt_entry(
+    prompt_name: str, registry: Dict[str, Any], logger: logging.Logger
 ) -> str:
-    """Derive canonical relative key from loader filename when resolver is absent."""
-    searchpath = getattr(env.loader, "searchpath", None)
-    if not filename or not searchpath:
-        return ref_name
-    try:
-        return (
-            Path(filename)
-            .resolve()
-            .relative_to(Path(searchpath[0]).resolve())
-            .as_posix()
-        )
-    except ValueError:
-        return ref_name
+    """Resolve and validate a scalar registry prompt entry."""
+    if not prompt_name:
+        raise PromptFormatError("Invalid prompt reference: empty prompt name")
+    if prompt_name not in registry:
+        logger.warning(f"Prompt '{prompt_name}' not found in registry")
+        raise PromptNotFoundError(f"Prompt not found in registry: '{prompt_name}'")
+    return coerce_scalar_prompt(registry[prompt_name], f"registry for '{prompt_name}'")
 
 
-def load_template_partial(
-    env: SandboxedEnvironment, ref_name: str, current_name: str
-) -> Tuple[str, str]:
-    """Load a Jinja2 partial via single-stat confined loader or generic loader fallback."""
-    from jinja2 import TemplateError
-
-    assert env.loader is not None
-    single_loader = getattr(env.loader, "load_confined_partial", None)
-    try:
-        if single_loader is not None:
-            key, source = single_loader(ref_name)
-            return str(key), str(source)
-        dep_source, filename, _ = env.loader.get_source(env, ref_name)
-        return _fallback_canonical_key(env, ref_name, filename), dep_source
-    except PathTraversalError:
-        raise
-    except TemplateNotFound as exc:
-        raise PromptNotFoundError(
-            f"Referenced Jinja2 template '{ref_name}' not found (from '{current_name}')"
-        ) from exc
-    except (TemplateError, OSError, UnicodeDecodeError) as exc:
-        raise PromptFormatError(
-            f"Error loading Jinja2 template '{ref_name}': {exc}"
-        ) from exc
+def resolve_file_prompt_entry(
+    file_path: str,
+    version: Optional[Union[int, str]],
+    prompts_dir: Path,
+    finder: Callable[
+        [str, Optional[Union[int, str]]],
+        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
+    ],
+    logger: logging.Logger,
+) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
+    """Resolve and read a file: prompt reference with confinement for relative paths."""
+    if not file_path:
+        raise PromptFormatError("Invalid file prompt reference: empty file path")
+    path, ver = finder(file_path, version)
+    if path is None:
+        logger.warning(f"Prompt file not found: {file_path}")
+        raise PromptNotFoundError(f"Prompt file not found: '{file_path}'")
+    root = None if Path(file_path).is_absolute() else prompts_dir
+    return read_prompt_file_text(path, file_path, root), path, ver
 
 
-def create_jinja_env(prompts_dir: Path) -> SandboxedEnvironment:
-    """Create the sandboxed Jinja2 environment rooted at prompts_dir."""
-    return build_sandbox_env(ConfinedFileSystemLoader(str(prompts_dir)))
+def resolve_yaml_prompt_entry(
+    file_path: str,
+    key_path: str,
+    version: Optional[Union[int, str]],
+    prompts_dir: Path,
+    finder: Callable[
+        [str, Optional[Union[int, str]]],
+        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
+    ],
+    logger: logging.Logger,
+) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
+    """Resolve and read a yaml: prompt reference with confinement for relative paths."""
+    path, ver = finder(file_path, version)
+    if path is None:
+        logger.warning(f"YAML prompt file not found: {file_path}#{key_path}")
+        raise PromptNotFoundError(f"YAML prompt file not found: '{file_path}'")
+    root = None if Path(file_path).is_absolute() else prompts_dir
+    return (
+        read_yaml_prompt_value(path, file_path, key_path, logger, root),
+        path,
+        ver,
+    )
+
+
+def check_prompt_cache(
+    enable_cache: bool,
+    cache: Dict[Tuple[str, Optional[int]], str],
+    cache_targets: Dict[Tuple[str, Optional[int]], str],
+    kind: str,
+    path: str,
+    cache_key: Tuple[str, Optional[int]],
+    version: Optional[Union[int, str]],
+    finder: Callable[
+        [str, Optional[Union[int, str]]],
+        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
+    ],
+) -> Optional[str]:
+    """Return cached prompt text if valid, revalidating file/yaml target versions."""
+    if not enable_cache or cache_key not in cache:
+        return None
+    if kind == "prompt":
+        return cache[cache_key]
+    current_path, _ = finder(path, version)
+    if current_path is not None and str(current_path) == cache_targets.get(cache_key):
+        return cache[cache_key]
+    cache.pop(cache_key, None)
+    cache_targets.pop(cache_key, None)
+    return None
+
+
+def build_prompt_service_info(
+    config_available: bool,
+    prompts_dir: Path,
+    registry_path: Path,
+    enable_cache: bool,
+    cache_size: int,
+    registry_size: int,
+    prefixes: Tuple[str, ...],
+) -> Dict[str, Any]:
+    """Build service status metadata dictionary for PromptManagerService."""
+    return {
+        "service": "PromptManagerService",
+        "config_available": config_available,
+        "prompts_dir": str(prompts_dir),
+        "registry_path": str(registry_path),
+        "cache_enabled": enable_cache,
+        "cache_size": cache_size,
+        "registry_size": registry_size,
+        "supported_prefixes": list(prefixes),
+    }

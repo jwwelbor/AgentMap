@@ -47,15 +47,22 @@ def _build_service(*, enable_cache: bool = False) -> PromptManagerService:
     return PromptManagerService(app_config, logging_svc)
 
 
+@pytest.fixture(autouse=True)
+def _restore_global_prompt_manager():
+    import agentmap.services.prompt_manager_service as pms_mod
+
+    prev = pms_mod._prompt_manager
+    yield
+    pms_mod._prompt_manager = prev
+
+
 @pytest.fixture
 def svc():
-    """PromptManagerService with caching disabled."""
     return _build_service(enable_cache=False)
 
 
 @pytest.fixture
 def svc_cached():
-    """PromptManagerService with caching enabled."""
     return _build_service(enable_cache=True)
 
 
@@ -297,13 +304,10 @@ class TestServiceInfo:
 
 
 class TestGetFormattedPromptFallback:
-
-    def test_primary_prompt_used(self):
+    def test_primary_prompt_used(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt="prompt:welcome",
                 template_file="file:agents/llm/code_reviewer.txt",
@@ -314,12 +318,10 @@ class TestGetFormattedPromptFallback:
         assert "Zara" in result
         assert "Test" in result
 
-    def test_falls_through_to_file(self):
+    def test_falls_through_to_file(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt=None,
                 template_file="file:workflows/support/triage.txt",
@@ -334,12 +336,10 @@ class TestGetFormattedPromptFallback:
         assert "T-1" in result
         assert "Yan" in result
 
-    def test_falls_through_to_default(self):
+    def test_falls_through_to_default(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt=None,
                 template_file=None,

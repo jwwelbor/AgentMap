@@ -185,12 +185,12 @@ class LLMAgent(BaseAgent, LLMCapableAgent, PromptCapableAgent):
         return build_user_input_text(inputs, self.input_fields, self.memory_key)
 
     def _initialize_memory_if_needed(self, inputs: Dict[str, Any]) -> None:
-        """Initialize memory in inputs and render/add system message if configured."""
+        """Render system prompt before initializing memory so failures don't poison inputs."""
         if self.memory_key not in inputs:
-            inputs[self.memory_key] = []
             system_prompt = render_agent_system_prompt(
                 self.prompt, self.resolved_prompt, inputs, self.prompt_manager_service
             )
+            inputs[self.memory_key] = []
             if system_prompt:
                 add_system_message(inputs, system_prompt, self.memory_key)
 

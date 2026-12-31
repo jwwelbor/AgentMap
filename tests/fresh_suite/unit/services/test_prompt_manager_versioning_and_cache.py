@@ -192,9 +192,15 @@ class TestPromptManagerVersioningAndCache(unittest.TestCase):
         root.write_text("{% include 'partials/p.j2' %}", encoding="utf-8")
         baseline = self.service.resolve_prompt_info("file:snap.md.j2").digest
 
-        def mutate_after_collect(env, source, *, prompt_ref, origin_name=None):
+        def mutate_after_collect(
+            env, source, *, prompt_ref, origin_name=None, load_partial
+        ):
             result = original_collect(
-                env, source, prompt_ref=prompt_ref, origin_name=origin_name
+                env,
+                source,
+                prompt_ref=prompt_ref,
+                origin_name=origin_name,
+                load_partial=load_partial,
             )
             # Simulate concurrent modification on disk after hashing snapshot.
             part.write_text("NEW", encoding="utf-8")

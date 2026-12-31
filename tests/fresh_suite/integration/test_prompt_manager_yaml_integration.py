@@ -65,6 +65,9 @@ class TestPromptManagerYamlIntegration(unittest.TestCase):
             yaml.dump(onboarding_prompts, f, default_flow_style=False)
 
         # --- Build real service with real config pointing at temp dir ---
+        import agentmap.services.prompt_manager_service as pms_mod
+
+        self.addCleanup(setattr, pms_mod, "_prompt_manager", pms_mod._prompt_manager)
         mock_config = self._build_config_service()
         mock_logging = self._build_logging_service()
         self.service = PromptManagerService(mock_config, mock_logging)

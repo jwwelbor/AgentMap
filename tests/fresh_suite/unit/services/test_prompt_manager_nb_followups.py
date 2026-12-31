@@ -118,13 +118,18 @@ class TestPromptManagerNBFollowups(unittest.TestCase):
         with self.assertRaises(PromptFormatError):
             summary_agent.process({"text": "missing role"})
 
+        # Without PromptManagerService, init succeeds for two-step injection,
+        # and runtime process() fails loud on unrendered .j2 references.
+        late_agent = LLMAgent(
+            name="no_pm",
+            prompt="file:sys.md.j2",
+            context={"provider": "openai", "input_fields": ["role", "user_msg"]},
+            logger=self.mock_logging.get_class_logger(self),
+            prompt_manager_service=None,
+        )
+        late_agent.configure_llm_service(llm_service)
         with self.assertRaises(PromptFormatError):
-            LLMAgent(
-                name="no_pm",
-                prompt="file:sys.md.j2",
-                logger=self.mock_logging.get_class_logger(self),
-                prompt_manager_service=None,
-            )
+            late_agent.process({"role": "analyst", "user_msg": "hello"})
 
     def test_nb8_corrupt_configured_registry_does_not_fall_back(self):
         bad_reg = self.temp_dir / "bad_registry.yaml"
