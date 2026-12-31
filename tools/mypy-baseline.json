@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "captured_at_utc": "2026-12-22T18:04:05.512075+00:00",
+  "captured_at_utc": "2026-12-31T00:34:58.973551+00:00",
   "environment": {
     "python_version": "3.12.3",
     "mypy_version": "mypy 1.19.1 (compiled: yes)",
-    "uv_lock_sha256": "d42cb90036a65c22cc3102bed0d31f9102626ec8a55d01992421d6a40d06140f",
+    "uv_lock_sha256": "0cd1f815d078354941a2b50e116c312aebd88ae8e4627c918bcc50b3e76f2b21",
     "dependency_manifest_sha256": "6487c72d6c658c6666945e29fd5a87caab0329051a99f317033867cc48638abe",
     "mypy_ini_sha256": "e36fb60c2769ef549fc1b3e720262bc01bb2fd9e6bcb1f81805b1ef1ef49c373",
-    "source_sha256": "74db56debb8471c1d32047cab258d974ef5d864e97ce6ac81d1df435d5e28f8d",
-    "git_commit": "576b050b3578c59314a6c9c74202f8e2454e1607",
+    "source_sha256": "cd8ad1fc07e0ccedf96fe8d48b4cf3e8b6f3a71a138bc8a51747efe180267e35",
+    "git_commit": "38d5e2bbb9fc2b35c74a7632d34711b6df40fa9b",
     "command": "[\"<python>\",\"-m\",\"mypy\",\"--no-incremental\",\"--no-pretty\",\"--show-column-numbers\",\"--show-error-codes\",\"--no-error-summary\",\"src\"]"
   },
   "counts": {

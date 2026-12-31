@@ -429,8 +429,10 @@ class TestPromptManagerService(unittest.TestCase):
         self.assertEqual(result2, "Welcome to AgentMap!")
 
         # Verify cache was populated
-        self.assertIn("prompt:welcome", self.service._cache)
-        self.assertEqual(self.service._cache["prompt:welcome"], "Welcome to AgentMap!")
+        self.assertIn(("prompt:welcome", None), self.service._cache)
+        self.assertEqual(
+            self.service._cache[("prompt:welcome", None)], "Welcome to AgentMap!"
+        )
 
     def test_resolve_prompt_caching_disabled(self):
         """Test resolve_prompt() doesn't cache when disabled."""
@@ -650,25 +652,18 @@ class TestPromptManagerService(unittest.TestCase):
             )
 
     def test_get_formatted_prompt_helper_function(self):
-        """Test get_formatted_prompt() helper function with fallback logic."""
+        """Test get_formatted_prompt() calls prompt_manager.format_prompt directly."""
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
         mock_logger = Mock()
         values = {"key": "value"}
 
-        with (
-            patch(
-                "agentmap.services.prompt_manager_service.get_prompt_manager"
-            ) as mock_get_manager,
-            patch(
-                "agentmap.services.prompt_manager_service.resolve_prompt"
-            ) as mock_resolve,
-        ):
-
+        with patch(
+            "agentmap.services.prompt_manager_service.get_prompt_manager"
+        ) as mock_get_manager:
             mock_manager = Mock()
             mock_manager.format_prompt.return_value = "Final formatted prompt"
             mock_get_manager.return_value = mock_manager
-            mock_resolve.return_value = "Resolved template"
 
             # Test with primary prompt
             result = get_formatted_prompt(
@@ -681,38 +676,31 @@ class TestPromptManagerService(unittest.TestCase):
             )
 
             self.assertEqual(result, "Final formatted prompt")
-            mock_resolve.assert_called_once_with("Primary template")
+            mock_manager.format_prompt.assert_called_once_with(
+                "Primary template", values
+            )
 
     def test_get_formatted_prompt_fallback_chain(self):
-        """Test get_formatted_prompt() fallback chain when primary fails."""
+        """Test get_formatted_prompt() fallback chain when primary raises PromptResolutionError."""
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
         mock_logger = Mock()
         values = {"key": "value"}
 
-        with (
-            patch(
-                "agentmap.services.prompt_manager_service.get_prompt_manager"
-            ) as mock_get_manager,
-            patch(
-                "agentmap.services.prompt_manager_service.resolve_prompt"
-            ) as mock_resolve,
-        ):
-
+        with patch(
+            "agentmap.services.prompt_manager_service.get_prompt_manager"
+        ) as mock_get_manager:
             mock_manager = Mock()
             mock_get_manager.return_value = mock_manager
 
-            # Configure primary to fail, template_file to succeed
-            def resolve_side_effect(prompt):
+            def format_side_effect(prompt, _values):
                 if prompt == "Primary template":
-                    raise Exception("Primary failed")
-                elif prompt == "fallback_file.txt":
-                    return "Resolved fallback"
-                else:
-                    return prompt
+                    raise PromptResolutionError("Primary failed")
+                if prompt == "fallback_file.txt":
+                    return "Fallback formatted"
+                return prompt
 
-            mock_resolve.side_effect = resolve_side_effect
-            mock_manager.format_prompt.return_value = "Fallback formatted"
+            mock_manager.format_prompt.side_effect = format_side_effect
 
             result = get_formatted_prompt(
                 primary_prompt="Primary template",
@@ -799,7 +787,7 @@ class TestPromptManagerService(unittest.TestCase):
         self.assertTrue(all(r == "Welcome to AgentMap!" for r in results))
 
         # Cache should have the entry
-        self.assertIn("prompt:welcome", self.service._cache)
+        self.assertIn(("prompt:welcome", None), self.service._cache)
 
     # =============================================================================
     # 10. Integration Tests

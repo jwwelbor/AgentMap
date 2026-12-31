@@ -231,7 +231,7 @@ class TestCaching:
 
     def test_cache_populated(self, svc_cached):
         svc_cached.resolve_prompt("prompt:farewell")
-        assert "prompt:farewell" in svc_cached._cache
+        assert ("prompt:farewell", None) in svc_cached._cache
 
     def test_cached_result_matches(self, svc_cached):
         result1 = svc_cached.resolve_prompt("prompt:farewell")

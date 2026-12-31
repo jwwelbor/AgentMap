@@ -175,7 +175,7 @@ class AgentFactoryService:
         except Exception as e:
             raise AgentInitializationError(
                 f"Failed to create agent instance for node '{node.name}': {str(e)}"
-            )
+            ) from e
 
         if agent_class.__name__ == "OrchestratorAgent" and node_registry:
             self.logger.debug(
