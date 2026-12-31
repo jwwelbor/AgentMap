@@ -108,20 +108,12 @@ class SummaryAgent(BaseAgent, LLMCapableAgent):
 
         # If we have a prompt manager service, use it to resolve the prompt
         if self.prompt_manager_service:
-            try:
-                resolved: str = self.prompt_manager_service.resolve_prompt(prompt)
-                if (
-                    resolved != prompt
-                ):  # Only log if resolution actually changed the prompt
-                    self.log_debug(
-                        f"Resolved prompt reference '{prompt}' to {len(resolved)} characters"
-                    )
-                return resolved
-            except Exception as e:
-                self.log_warning(
-                    f"Failed to resolve prompt '{prompt}': {e}. Using original prompt."
+            resolved: str = self.prompt_manager_service.resolve_prompt(prompt)
+            if resolved != prompt:  # Only log if resolution actually changed the prompt
+                self.log_debug(
+                    f"Resolved prompt reference '{prompt}' to {len(resolved)} characters"
                 )
-                return prompt
+            return resolved
         else:
             # No prompt manager service available, use prompt as-is
             return prompt

@@ -12,6 +12,11 @@ from unittest.mock import Mock, mock_open, patch
 
 import yaml
 
+from agentmap.exceptions import (
+    PromptFormatError,
+    PromptNotFoundError,
+    PromptResolutionError,
+)
 from agentmap.services.prompt_manager_service import PromptManagerService
 from tests.utils.mock_service_factory import MockServiceFactory
 
@@ -328,12 +333,13 @@ class TestPromptManagerService(unittest.TestCase):
         self.assertEqual(result, "Welcome to AgentMap!")
 
     def test_resolve_prompt_registry_reference_not_found(self):
-        """Test resolve_prompt() with missing registry reference."""
+        """Test resolve_prompt() raises PromptNotFoundError on missing registry reference."""
         # Set up registry
         self.service._registry = self.mock_registry
 
-        result = self.service.resolve_prompt("prompt:nonexistent")
-        self.assertEqual(result, "[Prompt not found: nonexistent]")
+        with self.assertRaises(PromptNotFoundError) as ctx:
+            self.service.resolve_prompt("prompt:nonexistent")
+        self.assertIn("nonexistent", str(ctx.exception))
 
     @patch("builtins.open", new_callable=mock_open, read_data="File prompt content")
     def test_resolve_prompt_file_reference(self, mock_file):
@@ -346,10 +352,11 @@ class TestPromptManagerService(unittest.TestCase):
             mock_file.assert_called_once()
 
     def test_resolve_prompt_file_reference_not_found(self):
-        """Test resolve_prompt() with missing file reference."""
+        """Test resolve_prompt() raises PromptNotFoundError on missing file reference."""
         with patch.object(self.service, "_find_resource", return_value=None):
-            result = self.service.resolve_prompt("file:missing.txt")
-            self.assertEqual(result, "[Prompt file not found: missing.txt]")
+            with self.assertRaises(PromptNotFoundError) as ctx:
+                self.service.resolve_prompt("file:missing.txt")
+            self.assertIn("missing.txt", str(ctx.exception))
 
     @patch("builtins.open", new_callable=mock_open)
     @patch("yaml.safe_load")
@@ -380,22 +387,22 @@ class TestPromptManagerService(unittest.TestCase):
     def test_resolve_prompt_yaml_reference_key_not_found(
         self, mock_yaml_load, mock_file
     ):
-        """Test resolve_prompt() with YAML reference and missing key."""
+        """Test resolve_prompt() raises PromptNotFoundError on missing YAML key."""
         yaml_content = {"existing": "value"}
         mock_yaml_load.return_value = yaml_content
 
         with patch.object(self.service, "_find_resource") as mock_find:
             mock_find.return_value = Path("test.yaml")
 
-            result = self.service.resolve_prompt("yaml:test.yaml#missing.key")
-            self.assertEqual(result, "[Key not found in YAML: missing.key]")
+            with self.assertRaises(PromptNotFoundError) as ctx:
+                self.service.resolve_prompt("yaml:test.yaml#missing.key")
+            self.assertIn("missing.key", str(ctx.exception))
 
     def test_resolve_prompt_yaml_reference_invalid_format(self):
-        """Test resolve_prompt() with invalid YAML reference format."""
-        result = self.service.resolve_prompt("yaml:missing_hash_key")
-        self.assertEqual(
-            result, "[Invalid YAML reference (missing #key): missing_hash_key]"
-        )
+        """Test resolve_prompt() raises PromptFormatError on invalid YAML reference format."""
+        with self.assertRaises(PromptFormatError) as ctx:
+            self.service.resolve_prompt("yaml:missing_hash_key")
+        self.assertIn("missing #key", str(ctx.exception))
 
     def test_resolve_prompt_plain_text(self):
         """Test resolve_prompt() with plain text (no prefix)."""
@@ -722,17 +729,19 @@ class TestPromptManagerService(unittest.TestCase):
     # =============================================================================
 
     def test_resolve_prompt_error_handling(self):
-        """Test resolve_prompt() error handling for various failure scenarios."""
+        """Test resolve_prompt() raises PromptFormatError on unreadable prompt file."""
         # Test file reading error
         with patch.object(self.service, "_find_resource") as mock_find:
             mock_find.return_value = Path("problematic_file.txt")
 
             with patch("builtins.open", side_effect=PermissionError("Access denied")):
-                result = self.service.resolve_prompt("file:problematic_file.txt")
-                self.assertIn("[Error reading prompt file:", result)
+                with self.assertRaises(PromptFormatError) as ctx:
+                    self.service.resolve_prompt("file:problematic_file.txt")
+                self.assertIsInstance(ctx.exception, PromptResolutionError)
+                self.assertIn("problematic_file.txt", str(ctx.exception))
 
     def test_resolve_prompt_yaml_non_scalar_value(self):
-        """Test resolve_prompt() with YAML reference returning non-scalar value."""
+        """Test resolve_prompt() raises PromptFormatError on non-scalar YAML value."""
         yaml_content = {"config": {"settings": {"complex": {"nested": "object"}}}}
 
         with (
@@ -743,8 +752,10 @@ class TestPromptManagerService(unittest.TestCase):
 
             mock_find.return_value = Path("test.yaml")
 
-            result = self.service.resolve_prompt("yaml:test.yaml#config.settings")
-            self.assertIn("[Invalid prompt type in YAML:", result)
+            with self.assertRaises(PromptFormatError) as ctx:
+                self.service.resolve_prompt("yaml:test.yaml#config.settings")
+            self.assertIsInstance(ctx.exception, PromptResolutionError)
+            self.assertIn("expected scalar", str(ctx.exception))
 
     def test_format_prompt_all_methods_fail(self):
         """Test format_prompt() when all formatting methods fail."""

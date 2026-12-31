@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agentmap.exceptions import PromptFormatError, PromptNotFoundError
 from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.config.config_service import ConfigService
 from agentmap.services.logging_service import LoggingService
@@ -76,8 +77,8 @@ class TestRegistryResolution:
         assert "{goal}" in result
 
     def test_missing_key(self, svc):
-        result = svc.resolve_prompt("prompt:does_not_exist")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="does_not_exist"):
+            svc.resolve_prompt("prompt:does_not_exist")
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +109,8 @@ class TestFileResolution:
         assert "JSON" in result
 
     def test_missing_file(self, svc):
-        result = svc.resolve_prompt("file:does/not/exist.txt")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="does/not/exist.txt"):
+            svc.resolve_prompt("file:does/not/exist.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +138,12 @@ class TestYamlResolution:
         assert "{previous_agent}" in result
 
     def test_missing_key_path(self, svc):
-        result = svc.resolve_prompt(f"yaml:{self._base}#responses.nonexistent")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="responses.nonexistent"):
+            svc.resolve_prompt(f"yaml:{self._base}#responses.nonexistent")
 
     def test_missing_hash_separator(self, svc):
-        result = svc.resolve_prompt(f"yaml:{self._base}")
-        assert "missing #key" in result.lower() or "invalid" in result.lower()
+        with pytest.raises(PromptFormatError, match="missing #key"):
+            svc.resolve_prompt(f"yaml:{self._base}")
 
 
 # ---------------------------------------------------------------------------

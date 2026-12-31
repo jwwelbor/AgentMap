@@ -37,6 +37,10 @@ from agentmap.exceptions.service_exceptions import (
     LLMResolvedCallError,
     LLMServiceError,
     LLMTimeoutError,
+    PromptFormatError,
+    PromptNotFoundError,
+    PromptResolutionError,
+    PromptVersionError,
     ResponseCaptureFailure,
 )
 from agentmap.exceptions.storage_exceptions import (
@@ -84,6 +88,10 @@ __all__ = [
     "LLMRateLimitError",
     "LLMResolvedCallError",
     "LLMBudgetExceededError",
+    "PromptResolutionError",
+    "PromptNotFoundError",
+    "PromptFormatError",
+    "PromptVersionError",
     "StorageAuthenticationError",
     "StorageConnectionError",
     "StorageConfigurationError",
