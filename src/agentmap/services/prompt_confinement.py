@@ -42,10 +42,25 @@ def create_snapshot_jinja_env(sources: Dict[str, str]) -> SandboxedEnvironment:
     return build_sandbox_env(DictLoader(sources))
 
 
+def _check_symlink_loop(candidate: Path, resource_path: str) -> None:
+    """Detect symlink loops on Python 3.14+ where non-strict resolve() no longer raises."""
+    try:
+        candidate.resolve(strict=True)
+    except RuntimeError as exc:
+        raise PromptFormatError(
+            f"Symlink loop resolving prompt resource: '{resource_path}'"
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PromptFormatError(
+                f"Symlink loop resolving prompt resource: '{resource_path}'"
+            ) from exc
+
+
 def ensure_within_dir(root_dir: Path, candidate: Path, resource_path: str) -> Path:
     """Raise PathTraversalError if candidate resolves outside root_dir.
 
-    Raises PromptFormatError on NUL bytes or symlink loops (RuntimeError).
+    Raises PromptFormatError on NUL bytes or symlink loops (RuntimeError / ELOOP).
     """
     if "\x00" in resource_path:
         raise PromptFormatError(
@@ -58,6 +73,7 @@ def ensure_within_dir(root_dir: Path, candidate: Path, resource_path: str) -> Pa
         raise PromptFormatError(
             f"Symlink loop resolving prompt resource: '{resource_path}'"
         ) from exc
+    _check_symlink_loop(candidate, resource_path)
     if not resolved.is_relative_to(root_resolved):
         raise PathTraversalError(
             f"Path traversal not allowed for prompt resource: '{resource_path}'"

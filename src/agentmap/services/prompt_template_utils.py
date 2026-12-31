@@ -2,6 +2,7 @@
 Template rendering, versioning, and transitive digest helpers for PromptManagerService.
 """
 
+import errno
 import re
 from collections import deque
 from pathlib import Path
@@ -155,11 +156,16 @@ def _scan_versioned_siblings(
         if not match:
             continue
         try:
-            entry.resolve()
+            entry.resolve(strict=True)
         except RuntimeError as exc:
             raise PromptFormatError(
                 f"Symlink loop resolving prompt resource: '{entry.name}'"
             ) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PromptFormatError(
+                    f"Symlink loop resolving prompt resource: '{entry.name}'"
+                ) from exc
         if entry.is_file():
             matches.append((int(match.group(1)), entry.name, entry))
 

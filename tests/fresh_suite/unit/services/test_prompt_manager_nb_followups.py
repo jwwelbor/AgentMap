@@ -1,5 +1,6 @@
 """Regression tests for CC-007 deferred NB items (NB1, NB3, NB7, NB8, NB10, NB15, NB16)."""
 
+import errno
 import shutil
 import tempfile
 import unittest
@@ -159,7 +160,12 @@ class TestPromptManagerNBFollowups(unittest.TestCase):
         b.symlink_to(a)
         with self.assertRaises(PromptFormatError) as ctx:
             self.service.resolve_prompt("file:loop_a.j2")
-        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        cause = ctx.exception.__cause__
+        self.assertTrue(
+            isinstance(cause, RuntimeError)
+            or (isinstance(cause, OSError) and cause.errno == errno.ELOOP),
+            f"Unexpected cause for symlink loop: {cause!r}",
+        )
 
     def test_nb16_empty_inline_string_rejects_version_pin(self):
         self.assertEqual(self.service.resolve_prompt(""), "")
