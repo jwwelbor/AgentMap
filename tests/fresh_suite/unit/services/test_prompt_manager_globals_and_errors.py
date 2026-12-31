@@ -108,23 +108,32 @@ class TestPromptManagerGlobalsAndErrors(unittest.TestCase):
         with (
             patch.object(
                 self.service,
-                "_find_resource_with_version",
-                return_value=(Path("problematic_file.txt"), None),
+                "_find_resource_with_confinement",
+                return_value=(
+                    Path("problematic_file.txt"),
+                    None,
+                    self.service.prompts_dir,
+                ),
             ),
-            patch("builtins.open", side_effect=PermissionError("Access denied")),
+            patch(
+                "agentmap.services.prompt_resource_loader.open_prompt_stream",
+                side_effect=PermissionError("Access denied"),
+            ),
         ):
             with self.assertRaises(PromptFormatError) as ctx:
                 self.service.resolve_prompt("file:problematic_file.txt")
         self.assertIsInstance(ctx.exception, PromptResolutionError)
+        self.assertIsInstance(ctx.exception.__cause__, PermissionError)
         self.assertIn("problematic_file.txt", str(ctx.exception))
+        self.assertIn("Access denied", str(ctx.exception))
 
     def test_resolve_prompt_yaml_non_scalar_value(self):
         yaml_content = {"config": {"settings": {"complex": {"nested": "object"}}}}
         with (
             patch.object(
                 self.service,
-                "_find_resource_with_version",
-                return_value=(Path("test.yaml"), None),
+                "_find_resource_with_confinement",
+                return_value=(Path("test.yaml"), None, self.service.prompts_dir),
             ),
             patch(
                 "agentmap.services.prompt_resource_loader.open_prompt_stream",

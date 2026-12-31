@@ -52,8 +52,8 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
         with (
             patch.object(
                 self.service,
-                "_find_resource_with_version",
-                return_value=(Path("test_prompt.txt"), None),
+                "_find_resource_with_confinement",
+                return_value=(Path("test_prompt.txt"), None, self.service.prompts_dir),
             ),
             patch(
                 "agentmap.services.prompt_resource_loader.open_prompt_stream",
@@ -66,7 +66,9 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
 
     def test_resolve_prompt_file_reference_not_found(self):
         with patch.object(
-            self.service, "_find_resource_with_version", return_value=(None, None)
+            self.service,
+            "_find_resource_with_confinement",
+            return_value=(None, None, None),
         ):
             with self.assertRaises(PromptNotFoundError) as ctx:
                 self.service.resolve_prompt("file:missing.txt")
@@ -83,8 +85,8 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
         with (
             patch.object(
                 self.service,
-                "_find_resource_with_version",
-                return_value=(Path("test.yaml"), None),
+                "_find_resource_with_confinement",
+                return_value=(Path("test.yaml"), None, self.service.prompts_dir),
             ),
             patch(
                 "agentmap.services.prompt_resource_loader.open_prompt_stream",
@@ -106,8 +108,8 @@ class TestPromptManagerResolutionAndFormat(unittest.TestCase):
         with (
             patch.object(
                 self.service,
-                "_find_resource_with_version",
-                return_value=(Path("test.yaml"), None),
+                "_find_resource_with_confinement",
+                return_value=(Path("test.yaml"), None, self.service.prompts_dir),
             ),
             patch(
                 "agentmap.services.prompt_resource_loader.open_prompt_stream",

@@ -64,16 +64,26 @@ def try_get_embedded_resource(
     return None
 
 
-def find_resource_with_version(
+ResourceObj = Union[Path, Traversable]
+VersionArg = Optional[Union[int, str]]
+ConfinementResult = Tuple[Optional[ResourceObj], Optional[int], Optional[Path]]
+ResourceFinder = Callable[
+    [str, VersionArg], Tuple[Optional[ResourceObj], Optional[int]]
+]
+ConfinementFinder = Callable[[str, VersionArg], ConfinementResult]
+
+
+def find_resource_with_confinement(
     prompts_dir: Path,
     resource_path: str,
-    version: Optional[Union[int, str]],
-    try_embedded: Callable[[str], Optional[Union[Path, Traversable]]],
-) -> Tuple[Optional[Union[Path, Traversable]], Optional[int]]:
-    """Resolve local or embedded resource with .v<N> rules and traversal checks.
+    version: VersionArg,
+    try_embedded: Callable[[str], Optional[ResourceObj]],
+) -> ConfinementResult:
+    """Resolve local or embedded resource and return its confinement root.
 
-    Explicit absolute paths (e.g. ``file:/abs/path``) are trusted caller-supplied
-    filesystem references; only relative paths are confined to ``prompts_dir``.
+    Returns ``prompts_dir`` as the confinement root only for relative local hits
+    under ``prompts_dir``; explicit absolute paths and embedded package fallback
+    resources return ``None`` as their confinement root.
     """
     if "\x00" in resource_path:
         raise PromptFormatError(
@@ -82,13 +92,13 @@ def find_resource_with_version(
     path = Path(resource_path)
     if path.is_absolute():
         resolved, ver = resolve_versioned_path(path, requested_version=version)
-        return (resolved, ver) if resolved is not None else (None, None)
+        return (resolved, ver, None) if resolved is not None else (None, None, None)
 
     local_path = resolve_local_path(prompts_dir, resource_path)
     resolved, ver = resolve_versioned_path(local_path, requested_version=version)
     if resolved is not None:
         confined = ensure_within_dir(prompts_dir, resolved, resource_path)
-        return confined, ver
+        return confined, ver, prompts_dir
 
     embedded = try_embedded(resource_path)
     if embedded is not None and version is not None:
@@ -96,7 +106,20 @@ def find_resource_with_version(
             f"Requested version v{normalize_version(version)} for embedded "
             f"unversioned prompt '{resource_path}'"
         )
-    return embedded, None
+    return embedded, None, None
+
+
+def find_resource_with_version(
+    prompts_dir: Path,
+    resource_path: str,
+    version: VersionArg,
+    try_embedded: Callable[[str], Optional[ResourceObj]],
+) -> Tuple[Optional[ResourceObj], Optional[int]]:
+    """Resolve local or embedded resource with .v<N> rules and traversal checks."""
+    resource, ver, _ = find_resource_with_confinement(
+        prompts_dir, resource_path, version, try_embedded
+    )
+    return resource, ver
 
 
 def read_prompt_file_text(
@@ -206,42 +229,32 @@ def resolve_registry_prompt_entry(
 
 def resolve_file_prompt_entry(
     file_path: str,
-    version: Optional[Union[int, str]],
-    prompts_dir: Path,
-    finder: Callable[
-        [str, Optional[Union[int, str]]],
-        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
-    ],
+    version: VersionArg,
+    finder: ConfinementFinder,
     logger: logging.Logger,
-) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
-    """Resolve and read a file: prompt reference with confinement for relative paths."""
+) -> Tuple[str, ResourceObj, Optional[int]]:
+    """Resolve and read a file: prompt reference using the resource's confinement root."""
     if not file_path:
         raise PromptFormatError("Invalid file prompt reference: empty file path")
-    path, ver = finder(file_path, version)
+    path, ver, root = finder(file_path, version)
     if path is None:
         logger.warning(f"Prompt file not found: {file_path}")
         raise PromptNotFoundError(f"Prompt file not found: '{file_path}'")
-    root = None if Path(file_path).is_absolute() else prompts_dir
     return read_prompt_file_text(path, file_path, root), path, ver
 
 
 def resolve_yaml_prompt_entry(
     file_path: str,
     key_path: str,
-    version: Optional[Union[int, str]],
-    prompts_dir: Path,
-    finder: Callable[
-        [str, Optional[Union[int, str]]],
-        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
-    ],
+    version: VersionArg,
+    finder: ConfinementFinder,
     logger: logging.Logger,
-) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
-    """Resolve and read a yaml: prompt reference with confinement for relative paths."""
-    path, ver = finder(file_path, version)
+) -> Tuple[str, ResourceObj, Optional[int]]:
+    """Resolve and read a yaml: prompt reference using the resource's confinement root."""
+    path, ver, root = finder(file_path, version)
     if path is None:
         logger.warning(f"YAML prompt file not found: {file_path}#{key_path}")
         raise PromptNotFoundError(f"YAML prompt file not found: '{file_path}'")
-    root = None if Path(file_path).is_absolute() else prompts_dir
     return (
         read_yaml_prompt_value(path, file_path, key_path, logger, root),
         path,
@@ -256,11 +269,8 @@ def check_prompt_cache(
     kind: str,
     path: str,
     cache_key: Tuple[str, Optional[int]],
-    version: Optional[Union[int, str]],
-    finder: Callable[
-        [str, Optional[Union[int, str]]],
-        Tuple[Optional[Union[Path, Traversable]], Optional[int]],
-    ],
+    version: VersionArg,
+    finder: ResourceFinder,
 ) -> Optional[str]:
     """Return cached prompt text if valid, revalidating file/yaml target versions."""
     if not enable_cache or cache_key not in cache:

@@ -30,7 +30,6 @@ from agentmap.services.protocols.service_protocols import PromptManagerServicePr
 
 ResourceObj = Union[Path, Traversable]
 VersionArg = Optional[Union[int, str]]
-LoadPartialFn = Callable[[SandboxedEnvironment, str, str], Tuple[str, str]]
 
 _ROOT_TEMPLATE_KEY = "\x00__root__"
 

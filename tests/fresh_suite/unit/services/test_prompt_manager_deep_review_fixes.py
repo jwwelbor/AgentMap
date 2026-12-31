@@ -15,7 +15,7 @@ from agentmap.agents.builtins.llm.anthropic_agent import AnthropicAgent
 from agentmap.agents.builtins.llm.google_agent import GoogleAgent
 from agentmap.agents.builtins.llm.llm_agent import LLMAgent
 from agentmap.agents.builtins.llm.openai_agent import OpenAIAgent
-from agentmap.exceptions import PromptFormatError
+from agentmap.exceptions import PromptFormatError, PromptNotFoundError
 from agentmap.exceptions.base_exceptions import PathTraversalError
 from agentmap.services.prompt_manager_service import PromptManagerService
 from tests.utils.mock_service_factory import MockServiceFactory
@@ -176,6 +176,27 @@ class TestPromptManagerDeepReviewFixes(unittest.TestCase):
         b.symlink_to(a)
         with self.assertRaises(PromptFormatError):
             self.service.resolve_prompt("file:foo.md.j2")
+
+    def test_cache_eviction_removes_stale_and_deleted_entries(self):
+        doc_v1 = self.prompts_dir / "doc.v1.txt"
+        doc_v1.write_text("v1", encoding="utf-8")
+        key = ("file:doc.txt", None)
+
+        self.assertEqual(self.service.resolve_prompt("file:doc.txt"), "v1")
+        self.assertIn(key, self.service._cache)
+        self.assertEqual(self.service._cache_targets[key], str(doc_v1.resolve()))
+
+        doc_v2 = self.prompts_dir / "doc.v2.txt"
+        doc_v2.write_text("v2", encoding="utf-8")
+        self.assertEqual(self.service.resolve_prompt("file:doc.txt"), "v2")
+        self.assertEqual(self.service._cache_targets[key], str(doc_v2.resolve()))
+
+        doc_v1.unlink()
+        doc_v2.unlink()
+        with self.assertRaises(PromptNotFoundError):
+            self.service.resolve_prompt("file:doc.txt")
+        self.assertNotIn(key, self.service._cache)
+        self.assertNotIn(key, self.service._cache_targets)
 
 
 if __name__ == "__main__":

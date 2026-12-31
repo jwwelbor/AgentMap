@@ -16,6 +16,7 @@ from agentmap.exceptions.service_exceptions import (
     PromptVersionError,
 )
 
+LoadPartialFn = Callable[[SandboxedEnvironment, str, str], Tuple[str, str]]
 _EXPLICIT_VERSION_RE = re.compile(r"^(?P<base>.+)\.v(?P<ver>\d+)$", re.ASCII)
 _VERSION_SUFFIX_RE = re.compile(r"^\.v\d+$", re.ASCII)
 _VERSION_STRING_RE = re.compile(r"^v?(\d+)$", re.ASCII)
@@ -213,7 +214,7 @@ def _record_dependency(
     origin_name: Optional[str],
     canonical_deps: Dict[str, str],
     loader_sources: Dict[str, str],
-    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
+    load_partial: LoadPartialFn,
 ) -> Optional[Tuple[str, str]]:
     """Resolve and record one partial dependency; return queue entry if newly discovered."""
     if ref_name in loader_sources:
@@ -238,7 +239,7 @@ def _process_ref_group(
     origin_name: Optional[str],
     canonical_deps: Dict[str, str],
     loader_sources: Dict[str, str],
-    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
+    load_partial: LoadPartialFn,
 ) -> Optional[Tuple[str, str]]:
     """Try fallback candidates in order; honor ignore_missing only for missing files."""
     last_missing: Optional[PromptNotFoundError] = None
@@ -267,7 +268,7 @@ def collect_template_dependencies(
     *,
     prompt_ref: str,
     origin_name: Optional[str] = None,
-    load_partial: Callable[[SandboxedEnvironment, str, str], Tuple[str, str]],
+    load_partial: LoadPartialFn,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Collect canonical partial digests and exact Jinja loader sources.
 

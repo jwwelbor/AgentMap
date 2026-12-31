@@ -99,12 +99,40 @@ class TestPromptManagerSecurityAndEdges(unittest.TestCase):
         (self.prompts_dir / "root.md.j2").write_text(
             "{% include 'part.j2' %}", encoding="utf-8"
         )
+        (self.prompts_dir / "cat.yaml").write_text("k: val\n", encoding="utf-8")
         with patch(
             "agentmap.services.prompt_confinement.os.open",
             side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
         ):
-            with self.assertRaises(PathTraversalError):
-                self.service.format_prompt("file:root.md.j2", {})
+            for call in (
+                lambda: self.service.format_prompt("file:root.md.j2", {}),
+                lambda: self.service.resolve_prompt("file:part.j2"),
+                lambda: self.service.resolve_prompt("yaml:cat.yaml#k"),
+            ):
+                with self.subTest(call=call):
+                    with self.assertRaises(PathTraversalError):
+                        call()
+
+    def test_embedded_relative_file_and_yaml_fallback_outside_prompts_dir(self):
+        embedded_dir = self.temp_dir / "embedded_pkg"
+        embedded_dir.mkdir()
+        emb_txt = embedded_dir / "sys_prompt.txt"
+        emb_yaml = embedded_dir / "sys_prompts.yaml"
+        emb_txt.write_text("embedded text", encoding="utf-8")
+        emb_yaml.write_text("grp:\n  msg: embedded yaml\n", encoding="utf-8")
+
+        def fake_embedded(name: str):
+            candidate = embedded_dir / name
+            return candidate if candidate.exists() else None
+
+        with patch.object(self.service, "_try_get_resource", side_effect=fake_embedded):
+            self.assertEqual(
+                self.service.resolve_prompt("file:sys_prompt.txt"), "embedded text"
+            )
+            self.assertEqual(
+                self.service.resolve_prompt("yaml:sys_prompts.yaml#grp.msg"),
+                "embedded yaml",
+            )
 
     @unittest.skipIf(os.name == "nt", "Backslash is a path separator on Windows")
     def test_posix_backslash_and_slash_partials_do_not_collide(self):

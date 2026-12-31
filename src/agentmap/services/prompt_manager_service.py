@@ -31,9 +31,10 @@ from agentmap.services.prompt_resolution_helpers import (
     resolve_template_format,
 )
 from agentmap.services.prompt_resource_loader import (
+    ConfinementResult,
     build_prompt_service_info,
     check_prompt_cache,
-    find_resource_with_version,
+    find_resource_with_confinement,
     load_registry_data,
     resolve_file_prompt_entry,
     resolve_registry_prompt_entry,
@@ -89,12 +90,18 @@ class PromptManagerService:
     def _find_resource(self, resource_path: str) -> Optional[Union[Path, Traversable]]:
         return self._find_resource_with_version(resource_path, version=None)[0]
 
+    def _find_resource_with_confinement(
+        self, resource_path: str, version: _VersionArg = None
+    ) -> ConfinementResult:
+        return find_resource_with_confinement(
+            self.prompts_dir, resource_path, version, self._try_get_resource
+        )
+
     def _find_resource_with_version(
         self, resource_path: str, version: _VersionArg = None
     ) -> _ResourceResult:
-        return find_resource_with_version(
-            self.prompts_dir, resource_path, version, self._try_get_resource
-        )
+        res, ver, _ = self._find_resource_with_confinement(resource_path, version)
+        return res, ver
 
     def _try_get_resource(
         self, resource_path: str
@@ -149,11 +156,7 @@ class PromptManagerService:
         self, file_path: str, version: _VersionArg = None
     ) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
         return resolve_file_prompt_entry(
-            file_path,
-            version,
-            self.prompts_dir,
-            self._find_resource_with_version,
-            self.logger,
+            file_path, version, self._find_resource_with_confinement, self.logger
         )
 
     def _resolve_yaml_prompt(
@@ -163,8 +166,7 @@ class PromptManagerService:
             file_path,
             key_path,
             version,
-            self.prompts_dir,
-            self._find_resource_with_version,
+            self._find_resource_with_confinement,
             self.logger,
         )
 

@@ -71,7 +71,11 @@ def resolve_local_path(prompts_dir: Path, resource_path: str) -> Path:
 
 
 def _verify_fd_within_dir(fd: int, root_dir: Path, resource_path: str) -> None:
-    """Ensure an open file descriptor refers to a regular file inside root_dir."""
+    """Ensure an open file descriptor refers to a regular file inside root_dir.
+
+    Post-open path verification relies on ``/proc/self/fd`` (available on Linux);
+    on platforms without procfs, only the pre-open resolve and ``S_ISREG`` check run.
+    """
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         raise PathTraversalError(
             f"Prompt resource is not a regular file: '{resource_path}'"
@@ -90,11 +94,14 @@ def open_confined_text(
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         stream = open(resolved, "r", encoding=encoding)
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise PathTraversalError(
+                    f"Prompt resource is not a regular file: '{resource_path}'"
+                )
+        except BaseException:
             stream.close()
-            raise PathTraversalError(
-                f"Prompt resource is not a regular file: '{resource_path}'"
-            )
+            raise
         return stream
     flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
     try:
