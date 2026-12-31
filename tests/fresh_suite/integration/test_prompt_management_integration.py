@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agentmap.exceptions import PromptFormatError, PromptNotFoundError
 from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.config.config_service import ConfigService
 from agentmap.services.logging_service import LoggingService
@@ -46,15 +47,22 @@ def _build_service(*, enable_cache: bool = False) -> PromptManagerService:
     return PromptManagerService(app_config, logging_svc)
 
 
+@pytest.fixture(autouse=True)
+def _restore_global_prompt_manager():
+    import agentmap.services.prompt_manager_service as pms_mod
+
+    prev = pms_mod._prompt_manager
+    yield
+    pms_mod._prompt_manager = prev
+
+
 @pytest.fixture
 def svc():
-    """PromptManagerService with caching disabled."""
     return _build_service(enable_cache=False)
 
 
 @pytest.fixture
 def svc_cached():
-    """PromptManagerService with caching enabled."""
     return _build_service(enable_cache=True)
 
 
@@ -76,8 +84,8 @@ class TestRegistryResolution:
         assert "{goal}" in result
 
     def test_missing_key(self, svc):
-        result = svc.resolve_prompt("prompt:does_not_exist")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="does_not_exist"):
+            svc.resolve_prompt("prompt:does_not_exist")
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +116,8 @@ class TestFileResolution:
         assert "JSON" in result
 
     def test_missing_file(self, svc):
-        result = svc.resolve_prompt("file:does/not/exist.txt")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="does/not/exist.txt"):
+            svc.resolve_prompt("file:does/not/exist.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +145,12 @@ class TestYamlResolution:
         assert "{previous_agent}" in result
 
     def test_missing_key_path(self, svc):
-        result = svc.resolve_prompt(f"yaml:{self._base}#responses.nonexistent")
-        assert "not found" in result.lower()
+        with pytest.raises(PromptNotFoundError, match="responses.nonexistent"):
+            svc.resolve_prompt(f"yaml:{self._base}#responses.nonexistent")
 
     def test_missing_hash_separator(self, svc):
-        result = svc.resolve_prompt(f"yaml:{self._base}")
-        assert "missing #key" in result.lower() or "invalid" in result.lower()
+        with pytest.raises(PromptFormatError, match="missing #key"):
+            svc.resolve_prompt(f"yaml:{self._base}")
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +238,7 @@ class TestCaching:
 
     def test_cache_populated(self, svc_cached):
         svc_cached.resolve_prompt("prompt:farewell")
-        assert "prompt:farewell" in svc_cached._cache
+        assert ("prompt:farewell", None) in svc_cached._cache
 
     def test_cached_result_matches(self, svc_cached):
         result1 = svc_cached.resolve_prompt("prompt:farewell")
@@ -296,13 +304,10 @@ class TestServiceInfo:
 
 
 class TestGetFormattedPromptFallback:
-
-    def test_primary_prompt_used(self):
+    def test_primary_prompt_used(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt="prompt:welcome",
                 template_file="file:agents/llm/code_reviewer.txt",
@@ -313,12 +318,10 @@ class TestGetFormattedPromptFallback:
         assert "Zara" in result
         assert "Test" in result
 
-    def test_falls_through_to_file(self):
+    def test_falls_through_to_file(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt=None,
                 template_file="file:workflows/support/triage.txt",
@@ -333,12 +336,10 @@ class TestGetFormattedPromptFallback:
         assert "T-1" in result
         assert "Yan" in result
 
-    def test_falls_through_to_default(self):
+    def test_falls_through_to_default(self, svc):
         from agentmap.services.prompt_manager_service import get_formatted_prompt
 
-        with patch(
-            "agentmap.services.prompt_manager_service._prompt_manager", _build_service()
-        ):
+        with patch("agentmap.services.prompt_manager_service._prompt_manager", svc):
             result = get_formatted_prompt(
                 primary_prompt=None,
                 template_file=None,

@@ -29,6 +29,7 @@ class GoogleAgent(LLMAgent):
         logger: Optional[logging.Logger] = None,
         execution_tracking_service: Optional[ExecutionTrackingService] = None,
         state_adapter_service: Optional[StateAdapterService] = None,
+        prompt_manager_service: Optional[Any] = None,
     ):
         """Initialize the Google agent with new protocol-based pattern."""
         # Ensure google provider is set for legacy mode
@@ -46,6 +47,7 @@ class GoogleAgent(LLMAgent):
             logger=logger,
             execution_tracking_service=execution_tracking_service,
             state_adapter_service=state_adapter_service,
+            prompt_manager_service=prompt_manager_service,
         )
 
         # CRITICAL: Force provider to google even if routing is enabled

@@ -6,6 +6,10 @@ import logging
 from typing import Any, Dict, Optional
 
 from agentmap.agents.base_agent import BaseAgent
+from agentmap.agents.builtins.agent_prompt_helper import (
+    render_agent_system_prompt,
+    resolve_agent_prompt,
+)
 from agentmap.services.execution_tracking_service import ExecutionTrackingService
 from agentmap.services.protocols import LLMCapableAgent, LLMServiceProtocol
 from agentmap.services.state_adapter_service import StateAdapterService
@@ -94,37 +98,8 @@ class SummaryAgent(BaseAgent, LLMCapableAgent):
         return self._llm_service
 
     def _resolve_prompt(self, prompt: str) -> str:
-        """
-        Resolve prompt using PromptManagerService if available.
-
-        Args:
-            prompt: Raw prompt string or prompt reference
-
-        Returns:
-            Resolved prompt text
-        """
-        if not prompt:
-            return ""
-
-        # If we have a prompt manager service, use it to resolve the prompt
-        if self.prompt_manager_service:
-            try:
-                resolved: str = self.prompt_manager_service.resolve_prompt(prompt)
-                if (
-                    resolved != prompt
-                ):  # Only log if resolution actually changed the prompt
-                    self.log_debug(
-                        f"Resolved prompt reference '{prompt}' to {len(resolved)} characters"
-                    )
-                return resolved
-            except Exception as e:
-                self.log_warning(
-                    f"Failed to resolve prompt '{prompt}': {e}. Using original prompt."
-                )
-                return prompt
-        else:
-            # No prompt manager service available, use prompt as-is
-            return prompt
+        """Resolve prompt using PromptManagerService if available."""
+        return resolve_agent_prompt(prompt, self.prompt_manager_service, self.log_debug)
 
     def process(self, inputs: Dict[str, Any]) -> Any:
         """Process inputs and generate a summary."""
@@ -168,13 +143,17 @@ class SummaryAgent(BaseAgent, LLMCapableAgent):
         if not isinstance(provider, str) or not provider:
             raise ValueError(f"LLM provider not configured for agent '{self.name}'")
 
+        system_prompt = render_agent_system_prompt(
+            self.prompt, self.resolved_prompt, inputs, self.prompt_manager_service
+        )
+
         try:
             # Prepare the content to summarize
             content_to_summarize = self._basic_concatenation(inputs)
 
             # Build messages for LLM call
             messages = [
-                {"role": "system", "content": self.resolved_prompt},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content_to_summarize},
             ]
 

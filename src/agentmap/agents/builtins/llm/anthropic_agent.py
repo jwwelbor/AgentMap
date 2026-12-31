@@ -29,6 +29,7 @@ class AnthropicAgent(LLMAgent):
         logger: Optional[logging.Logger] = None,
         execution_tracking_service: Optional[ExecutionTrackingService] = None,
         state_adapter_service: Optional[StateAdapterService] = None,
+        prompt_manager_service: Optional[Any] = None,
     ):
         """Initialize the Anthropic agent with new protocol-based pattern."""
         # Ensure anthropic provider is set for legacy mode
@@ -46,4 +47,5 @@ class AnthropicAgent(LLMAgent):
             logger=logger,
             execution_tracking_service=execution_tracking_service,
             state_adapter_service=state_adapter_service,
+            prompt_manager_service=prompt_manager_service,
         )

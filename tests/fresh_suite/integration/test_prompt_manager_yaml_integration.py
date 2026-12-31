@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from agentmap.exceptions import PromptFormatError, PromptNotFoundError
 from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.logging_service import LoggingService
 from agentmap.services.prompt_manager_service import PromptManagerService
@@ -64,6 +65,9 @@ class TestPromptManagerYamlIntegration(unittest.TestCase):
             yaml.dump(onboarding_prompts, f, default_flow_style=False)
 
         # --- Build real service with real config pointing at temp dir ---
+        import agentmap.services.prompt_manager_service as pms_mod
+
+        self.addCleanup(setattr, pms_mod, "_prompt_manager", pms_mod._prompt_manager)
         mock_config = self._build_config_service()
         mock_logging = self._build_logging_service()
         self.service = PromptManagerService(mock_config, mock_logging)
@@ -162,23 +166,26 @@ class TestPromptManagerYamlIntegration(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_yaml_missing_file_returns_error(self):
-        """yaml: prefix returns descriptive error for nonexistent file."""
-        result = self.service.resolve_prompt("yaml:does_not_exist.yaml#some.key")
-        self.assertIn("not found", result.lower())
+        """yaml: prefix raises PromptNotFoundError for nonexistent file."""
+        with self.assertRaises(PromptNotFoundError) as ctx:
+            self.service.resolve_prompt("yaml:does_not_exist.yaml#some.key")
+        self.assertIn("not found", str(ctx.exception).lower())
 
     def test_yaml_missing_key_returns_error(self):
-        """yaml: prefix returns error when key path doesn't exist in file."""
-        result = self.service.resolve_prompt(
-            "yaml:workflows/support/resolution_template.yaml#responses.nonexistent"
-        )
-        self.assertIn("not found", result.lower())
+        """yaml: prefix raises PromptNotFoundError when key path doesn't exist."""
+        with self.assertRaises(PromptNotFoundError) as ctx:
+            self.service.resolve_prompt(
+                "yaml:workflows/support/resolution_template.yaml#responses.nonexistent"
+            )
+        self.assertIn("not found", str(ctx.exception).lower())
 
     def test_yaml_missing_hash_returns_error(self):
-        """yaml: prefix returns error when # separator is missing."""
-        result = self.service.resolve_prompt(
-            "yaml:workflows/support/resolution_template.yaml"
-        )
-        self.assertIn("missing #key", result.lower())
+        """yaml: prefix raises PromptFormatError when # separator is missing."""
+        with self.assertRaises(PromptFormatError) as ctx:
+            self.service.resolve_prompt(
+                "yaml:workflows/support/resolution_template.yaml"
+            )
+        self.assertIn("missing #key", str(ctx.exception).lower())
 
     # -------------------------------------------------------------------------
     # Confirm registry still works alongside yaml:

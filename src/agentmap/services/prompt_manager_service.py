@@ -1,47 +1,57 @@
-"""
-PromptManagerService for AgentMap.
+"""Fail-loud prompt resolution, sandboxed Jinja2 rendering, versioning, and digests."""
 
-Service that provides prompt template loading, resolution, and formatting capabilities.
-Handles embedded resources, external files, and YAML configurations with proper
-dependency injection following established service patterns.
-"""
-
-import importlib.resources
-import importlib.util
+import dataclasses
 import logging
-import os
-import sys
+from functools import partial
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import IO, Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
-import yaml
+from jinja2.sandbox import SandboxedEnvironment
 
+from agentmap.exceptions.service_exceptions import PromptFormatError
+from agentmap.models.prompt_models import PromptInfo
 from agentmap.services.config.app_config_service import AppConfigService
 from agentmap.services.logging_service import LoggingService
+from agentmap.services.prompt_confinement import (
+    create_jinja_env,
+    load_template_partial,
+)
+from agentmap.services.prompt_resolution_helpers import (
+    KNOWN_PREFIXES,
+    build_prompt_snapshot,
+    execute_formatted_prompt_fallback,
+    format_legacy_template,
+    is_prompt_reference,
+    parse_prompt_ref,
+    reject_version_pin,
+    render_inline_jinja,
+    render_with_snapshot,
+    resolve_raw_prompt_source,
+    resolve_template_format,
+)
+from agentmap.services.prompt_resource_loader import (
+    ConfinementResult,
+    build_prompt_service_info,
+    check_prompt_cache,
+    find_resource_with_confinement,
+    load_registry_data,
+    resolve_file_prompt_entry,
+    resolve_registry_prompt_entry,
+    resolve_yaml_prompt_entry,
+    try_get_embedded_resource,
+)
+from agentmap.services.prompt_template_utils import (
+    collect_template_dependencies,
+    normalize_version,
+)
 
-
-def _open_text_resource(resource: Union[Path, Traversable]) -> IO[str]:
-    """Open filesystem paths and importlib resources as text streams."""
-    if isinstance(resource, Path):
-        return open(resource, "r")
-    return resource.open("r")
-
-
-def _resource_exists(resource: Union[Path, Traversable]) -> bool:
-    """Check for filesystem paths and importlib resources."""
-    if isinstance(resource, Path):
-        return resource.exists()
-    return resource.is_file()
+_VersionArg = Optional[Union[int, str]]
+_ResourceResult = Tuple[Optional[Union[Path, Traversable]], Optional[int]]
 
 
 class PromptManagerService:
-    """
-    Service for prompt template loading, resolution, and formatting.
-
-    Provides capabilities for loading templates from embedded resources, external files,
-    and YAML configurations with proper dependency injection and caching.
-    """
+    """Service for prompt template loading, resolution, versioning, and formatting."""
 
     def __init__(
         self, app_config_service: AppConfigService, logging_service: LoggingService
@@ -49,312 +59,236 @@ class PromptManagerService:
         """Initialize service with dependency injection."""
         self.config = app_config_service
         self.logger = logging_service.get_class_logger(self)
-
-        # Register as global singleton for backward compatibility
         global _prompt_manager
         _prompt_manager = self
 
-        # Get prompts configuration using specific getter method
-        prompts_config = self.config.get_prompts_config()
-        self.prompts_config = prompts_config
-        # TODO: move this to ConfigPathService
-        self.prompts_dir = Path(
-            prompts_config.get("directory", "agentmap_data/prompts")
-        )
+        cfg = self.config.get_prompts_config()
+        self.prompts_config = cfg
+        self.prompts_dir = Path(cfg.get("directory", "agentmap_data/prompts"))
         self.registry_path = Path(
-            prompts_config.get("registry_file", "agentmap_data/prompts/registry.yaml")
+            cfg.get("registry_file", "agentmap_data/prompts/registry.yaml")
         )
-        self.enable_cache = prompts_config.get("enable_cache", True)
+        self.enable_cache = cfg.get("enable_cache", True)
         self.template_location = "agentmap.templates.system"
-        self._cache: Dict[str, str] = {}
+        self._cache: Dict[Tuple[str, Optional[int]], str] = {}
+        self._cache_targets: Dict[Tuple[str, Optional[int]], str] = {}
+        self._jinja_env: Optional[SandboxedEnvironment] = None
+        self._jinja_env_dir: Optional[Path] = None
         self._registry = self._load_registry()
-
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
-
         self.logger.info("[PromptManagerService] Initialized")
-        self.logger.debug(f"Prompts directory: {self.prompts_dir}")
-        self.logger.debug(f"Registry path: {self.registry_path}")
-        self.logger.debug(f"Cache enabled: {self.enable_cache}")
 
-    def _load_registry(self) -> Dict[str, str]:
-        """Load prompt registry from configuration files."""
-        registry = {}
+    def _get_jinja_env(self) -> SandboxedEnvironment:
+        if self._jinja_env is None or self._jinja_env_dir != self.prompts_dir:
+            self._jinja_env = create_jinja_env(self.prompts_dir)
+            self._jinja_env_dir = self.prompts_dir
+        return self._jinja_env
 
-        # Try to load from configured registry path first
-        if self.registry_path.exists():
-            try:
-                with open(self.registry_path, "r") as f:
-                    loaded_registry = yaml.safe_load(f)
-                    registry = (
-                        loaded_registry if isinstance(loaded_registry, dict) else {}
-                    )
-                    self.logger.debug(
-                        f"Loaded {len(registry)} prompts from registry at {self.registry_path}"
-                    )
-                    return registry
-            except Exception as e:
-                self.logger.error(
-                    f"Error loading prompt registry from {self.registry_path}: {e}"
-                )
-
-        # Try to load from system registry as fallback
-        try:
-            system_registry = self._find_resource("registry.yaml")
-            if system_registry is not None and _resource_exists(system_registry):
-                with _open_text_resource(system_registry) as f:
-                    loaded_registry = yaml.safe_load(f)
-                    registry = (
-                        loaded_registry if isinstance(loaded_registry, dict) else {}
-                    )
-                    self.logger.debug(
-                        f"Loaded {len(registry)} prompts from system registry"
-                    )
-                    return registry
-            else:
-                self.logger.debug(
-                    "No system registry file found, continuing with empty registry"
-                )
-        except Exception as e:
-            self.logger.debug(
-                f"Could not load system registry (this is normal if not provided): {e}"
-            )
-
-        # Return empty registry if no files found (this is acceptable)
-        self.logger.debug("No prompt registry files found, using empty registry")
-        return registry
+    def _load_registry(self) -> Dict[str, Any]:
+        return load_registry_data(self.registry_path, self._find_resource, self.logger)
 
     def _find_resource(self, resource_path: str) -> Optional[Union[Path, Traversable]]:
-        """Find resource file in local directory or embedded resources."""
-        path = Path(resource_path)
-        if path.is_absolute() and path.exists():
-            return path
+        return self._find_resource_with_version(resource_path, version=None)[0]
 
-        local_path = self.prompts_dir / path
-        if local_path.exists():
-            return local_path
+    def _find_resource_with_confinement(
+        self, resource_path: str, version: _VersionArg = None
+    ) -> ConfinementResult:
+        return find_resource_with_confinement(
+            self.prompts_dir, resource_path, version, self._try_get_resource
+        )
 
-        return self._try_get_resource(resource_path)
+    def _find_resource_with_version(
+        self, resource_path: str, version: _VersionArg = None
+    ) -> _ResourceResult:
+        res, ver, _ = self._find_resource_with_confinement(resource_path, version)
+        return res, ver
 
     def _try_get_resource(
         self, resource_path: str
     ) -> Optional[Union[Path, Traversable]]:
-        """Try to find embedded resource using importlib."""
-        parts = resource_path.split("/")
-        package = self.template_location
+        return try_get_embedded_resource(
+            self.template_location, resource_path, self.logger
+        )
 
-        if len(parts) > 1:
-            subdir = ".".join(parts[:-1])
-            package = f"{package}.{subdir}"
-
-        resource_name = parts[-1]
-
-        try:
-            if sys.version_info >= (3, 9):
-                try:
-                    f = importlib.resources.files(package).joinpath(resource_name)
-                    return f if f.is_file() else None
-                except (ImportError, AttributeError, ValueError):
-                    pass
-
-            elif sys.version_info >= (3, 7):
-                try:
-                    with importlib.resources.path(package, resource_name) as p:
-                        return p if p.exists() else None
-                except (ImportError, FileNotFoundError):
-                    pass
-
-            spec = importlib.util.find_spec(package)
-            if spec and spec.origin:
-                full_path = Path(os.path.dirname(spec.origin)) / resource_name
-                return full_path if full_path.exists() else None
-
-        except Exception as e:
-            self.logger.debug(f"Error locating package resource '{resource_path}': {e}")
-
-        return None
-
-    def resolve_prompt(self, prompt_ref: str) -> str:
-        """
-        Resolve prompt reference to actual prompt text.
-
-        Args:
-            prompt_ref: Prompt reference (prompt:name, file:path, yaml:path#key, or plain text)
-
-        Returns:
-            Resolved prompt text
-        """
-        if not prompt_ref or not isinstance(prompt_ref, str):
+    def resolve_prompt(self, prompt_ref: str, *, version: _VersionArg = None) -> str:
+        """Resolve a prompt reference to raw text; revalidates file/yaml target versions."""
+        if not isinstance(prompt_ref, str):
+            reject_version_pin(version, "inline prompt text")  # type: ignore[unreachable]
             return prompt_ref
-
-        if self.enable_cache and prompt_ref in self._cache:
-            self.logger.debug(f"Prompt cache hit: {prompt_ref}")
-            return self._cache[prompt_ref]
-
-        try:
-            if prompt_ref.startswith("prompt:"):
-                result = self._resolve_registry_prompt(prompt_ref[7:])
-            elif prompt_ref.startswith("file:"):
-                result = self._resolve_file_prompt(prompt_ref[5:])
-            elif prompt_ref.startswith("yaml:"):
-                result = self._resolve_yaml_prompt(prompt_ref[5:])
-            else:
-                return prompt_ref
-
-            if self.enable_cache:
-                self._cache[prompt_ref] = result
-
-            return result
-        except Exception as e:
-            self.logger.error(f"Error resolving prompt reference '{prompt_ref}': {e}")
-            return f"[Error resolving prompt: {prompt_ref}]"
+        if not prompt_ref or not is_prompt_reference(prompt_ref):
+            reject_version_pin(version, "inline prompt text")
+            return prompt_ref
+        parsed = parse_prompt_ref(prompt_ref)
+        cache_key = (
+            prompt_ref,
+            normalize_version(version) if version is not None else None,
+        )
+        cached = check_prompt_cache(
+            self.enable_cache,
+            self._cache,
+            self._cache_targets,
+            parsed.kind,
+            parsed.path,
+            cache_key,
+            version,
+            self._find_resource_with_version,
+        )
+        if cached is not None:
+            return cached
+        result, target, _, _ = resolve_raw_prompt_source(
+            parsed,
+            version,
+            self.prompts_dir,
+            self._resolve_registry_prompt,
+            self._resolve_file_prompt,
+            self._resolve_yaml_prompt,
+        )
+        if self.enable_cache:
+            self._cache[cache_key] = result
+            if target is not None:
+                self._cache_targets[cache_key] = target
+        return result
 
     def _resolve_registry_prompt(self, prompt_name: str) -> str:
-        """Resolve prompt from registry by name."""
-        if prompt_name in self._registry:
-            self.logger.debug(f"Found prompt '{prompt_name}' in registry")
-            return self._registry[prompt_name]
+        return resolve_registry_prompt_entry(prompt_name, self._registry, self.logger)
 
-        self.logger.warning(f"Prompt '{prompt_name}' not found in registry")
-        return f"[Prompt not found: {prompt_name}]"
+    def _resolve_file_prompt(
+        self, file_path: str, version: _VersionArg = None
+    ) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
+        return resolve_file_prompt_entry(
+            file_path, version, self._find_resource_with_confinement, self.logger
+        )
 
-    def _resolve_file_prompt(self, file_path: str) -> str:
-        """Resolve prompt from file path."""
-        path = self._find_resource(file_path)
-        if not path:
-            self.logger.warning(f"Prompt file not found: {file_path}")
-            return f"[Prompt file not found: {file_path}]"
+    def _resolve_yaml_prompt(
+        self, file_path: str, key_path: str, version: _VersionArg = None
+    ) -> Tuple[str, Union[Path, Traversable], Optional[int]]:
+        return resolve_yaml_prompt_entry(
+            file_path,
+            key_path,
+            version,
+            self._find_resource_with_confinement,
+            self.logger,
+        )
 
-        try:
-            with _open_text_resource(path) as f:
-                content = f.read().strip()
-                self.logger.debug(
-                    f"Loaded prompt from file: {path} ({len(content)} chars)"
+    def _resolve_prompt_snapshot(
+        self,
+        prompt_ref: str,
+        *,
+        version: _VersionArg = None,
+        template_format: Optional[str] = None,
+    ) -> Tuple[PromptInfo, Dict[str, str]]:
+        if not prompt_ref or not isinstance(prompt_ref, str):
+            raise PromptFormatError("Prompt reference must be a non-empty string")
+        parsed = parse_prompt_ref(prompt_ref)
+        eff_format = resolve_template_format(parsed, template_format)
+        content, src, ver, root_key = resolve_raw_prompt_source(
+            parsed,
+            version,
+            self.prompts_dir,
+            self._resolve_registry_prompt,
+            self._resolve_file_prompt,
+            self._resolve_yaml_prompt,
+        )
+        return build_prompt_snapshot(
+            prompt_ref=prompt_ref,
+            parsed=parsed,
+            eff_format=eff_format,
+            content=content,
+            src=src,
+            ver=ver,
+            root_key=root_key,
+            prompts_dir=self.prompts_dir,
+            get_jinja_env=self._get_jinja_env,
+            collect_deps=partial(
+                collect_template_dependencies, load_partial=load_template_partial
+            ),
+        )
+
+    def resolve_prompt_info(
+        self,
+        prompt_ref: str,
+        *,
+        version: _VersionArg = None,
+        template_format: Optional[str] = None,
+    ) -> PromptInfo:
+        """Resolve prompt content, version metadata, dependencies, and SHA-256 digest."""
+        return self._resolve_prompt_snapshot(
+            prompt_ref, version=version, template_format=template_format
+        )[0]
+
+    def get_prompt(
+        self,
+        prompt_ref: str,
+        values: Optional[Dict[str, Any]] = None,
+        *,
+        version: _VersionArg = None,
+        template_format: Optional[str] = None,
+    ) -> PromptInfo:
+        """Resolve prompt with version/digest metadata and optionally render values."""
+        info, loader_sources = self._resolve_prompt_snapshot(
+            prompt_ref, version=version, template_format=template_format
+        )
+        if values is None:
+            return info
+        return dataclasses.replace(
+            info,
+            content=render_with_snapshot(info, loader_sources, values, self.logger),
+        )
+
+    def format_prompt(
+        self,
+        prompt_ref_or_text: str,
+        values: Dict[str, Any],
+        *,
+        version: _VersionArg = None,
+        template_format: Optional[str] = None,
+    ) -> str:
+        """Resolve and format a prompt using sandboxed Jinja2 or legacy {var}."""
+        if not isinstance(prompt_ref_or_text, str):
+            raise PromptFormatError("Prompt reference or text must be a string")
+        parsed = parse_prompt_ref(prompt_ref_or_text)
+        eff_format = resolve_template_format(parsed, template_format)
+        if parsed.kind == "inline":
+            reject_version_pin(version, "inline prompt text")
+            if eff_format == "jinja2":
+                deps_fn = partial(
+                    collect_template_dependencies, load_partial=load_template_partial
                 )
-                return content
-        except Exception as e:
-            self.logger.error(f"Error reading prompt file '{path}': {e}")
-            return f"[Error reading prompt file: {file_path}]"
-
-    def _resolve_yaml_prompt(self, yaml_ref: str) -> str:
-        """Resolve prompt from YAML file with key path."""
-        if "#" not in yaml_ref:
-            self.logger.warning(
-                f"Invalid YAML prompt reference (missing #key): {yaml_ref}"
-            )
-            return f"[Invalid YAML reference (missing #key): {yaml_ref}]"
-
-        file_path, key_path = yaml_ref.split("#", 1)
-        path = self._find_resource(file_path)
-
-        if not path:
-            self.logger.warning(f"YAML prompt file not found: {yaml_ref}")
-            return f"[YAML prompt file not found: {file_path}]"
-
-        try:
-            with _open_text_resource(path) as f:
-                data = yaml.safe_load(f)
-
-            keys = key_path.split(".")
-            value = data
-            for key in keys:
-                if isinstance(value, dict) and key in value:
-                    value = value[key]
-                else:
-                    self.logger.warning(
-                        f"Key '{key}' not found in YAML prompt path: {key_path}"
-                    )
-                    return f"[Key not found in YAML: {key_path}]"
-
-            if not isinstance(value, (str, int, float, bool)):
-                self.logger.warning(
-                    f"YAML prompt value is not a scalar type: {type(value)}"
+                return render_inline_jinja(
+                    self._get_jinja_env(), prompt_ref_or_text, values, deps_fn
                 )
-                return f"[Invalid prompt type in YAML: {type(value)}]"
-
-            result = str(value)
-            self.logger.debug(
-                f"Loaded prompt from YAML: {path}#{key_path} ({len(result)} chars)"
+            return format_legacy_template(prompt_ref_or_text, values, self.logger)
+        if eff_format == "jinja2":
+            info, loader_sources = self._resolve_prompt_snapshot(
+                prompt_ref_or_text, version=version, template_format="jinja2"
             )
-            return result
+            return render_with_snapshot(info, loader_sources, values, self.logger)
+        return format_legacy_template(
+            self.resolve_prompt(prompt_ref_or_text, version=version),
+            values,
+            self.logger,
+        )
 
-        except Exception as e:
-            self.logger.error(f"Error reading YAML prompt file '{path}': {e}")
-            return f"[Error reading YAML prompt file: {file_path}]"
-
-    def get_registry(self) -> Dict[str, str]:
-        """Get copy of current prompt registry."""
+    def get_registry(self) -> Dict[str, Any]:
         return self._registry.copy()
 
     def clear_cache(self) -> None:
-        """Clear prompt resolution cache."""
         self._cache.clear()
+        self._cache_targets.clear()
         self.logger.debug("Cleared prompt cache")
 
-    def format_prompt(self, prompt_ref_or_text: str, values: Dict[str, Any]) -> str:
-        """
-        Format prompt with variable substitution.
-
-        Args:
-            prompt_ref_or_text: Prompt reference or text to format
-            values: Dictionary of values for variable substitution
-
-        Returns:
-            Formatted prompt text
-        """
-        known_prefixes = ["prompt:", "file:", "yaml:"]
-        is_reference = any(
-            prompt_ref_or_text.startswith(prefix) for prefix in known_prefixes
-        )
-
-        prompt_text = (
-            self.resolve_prompt(prompt_ref_or_text)
-            if is_reference
-            else prompt_ref_or_text
-        )
-
-        try:
-            from langchain_core.prompts import PromptTemplate
-
-            prompt_template = PromptTemplate(
-                template=prompt_text, input_variables=list(values.keys())
-            )
-            return prompt_template.format(**values)
-        except Exception as e:
-            self.logger.warning(
-                f"Error using LangChain PromptTemplate: {e}, falling back to standard formatting"
-            )
-            try:
-                return prompt_text.format(**values)
-            except Exception as e2:
-                self.logger.error(
-                    f"Error formatting prompt with standard formatting: {e2}"
-                )
-                result = prompt_text
-                for key, value in values.items():
-                    placeholder = "{" + key + "}"
-                    result = result.replace(placeholder, str(value))
-                return result
-
     def get_service_info(self) -> Dict[str, Any]:
-        """
-        Get information about the prompt manager service for debugging.
-
-        Returns:
-            Dictionary with service status and configuration info
-        """
-        return {
-            "service": "PromptManagerService",
-            "config_available": self.config is not None,
-            "prompts_dir": str(self.prompts_dir),
-            "registry_path": str(self.registry_path),
-            "cache_enabled": self.enable_cache,
-            "cache_size": len(self._cache),
-            "registry_size": len(self._registry),
-            "supported_prefixes": ["prompt:", "file:", "yaml:"],
-        }
+        return build_prompt_service_info(
+            self.config is not None,
+            self.prompts_dir,
+            self.registry_path,
+            self.enable_cache,
+            len(self._cache),
+            len(self._registry),
+            KNOWN_PREFIXES,
+        )
 
 
-# Global singleton instance for backward compatibility
 _prompt_manager: Optional[PromptManagerService] = None
 
 
@@ -364,19 +298,13 @@ def get_prompt_manager(
     """Get global PromptManagerService instance."""
     global _prompt_manager
     if _prompt_manager is None:
-        try:
-            from agentmap.runtime.runtime_manager import RuntimeManager
+        from agentmap.runtime.runtime_manager import RuntimeManager
 
-            if not RuntimeManager.is_initialized():
-                normalized_config_path = (
-                    str(config_path) if config_path is not None else None
-                )
-                RuntimeManager.initialize(config_file=normalized_config_path)
-            _prompt_manager = RuntimeManager.get_container().prompt_manager_service()
-        except Exception:
-            # Fallback for when DI is unavailable or being initialized
-            if _prompt_manager is None:
-                raise
+        if not RuntimeManager.is_initialized():
+            RuntimeManager.initialize(
+                config_file=str(config_path) if config_path else None
+            )
+        _prompt_manager = RuntimeManager.get_container().prompt_manager_service()
     if _prompt_manager is None:
         raise RuntimeError("Prompt manager service was not initialized")
     return _prompt_manager
@@ -386,9 +314,11 @@ def resolve_prompt(prompt_ref: str) -> str:
     """Convenience function to resolve prompt reference."""
     if not prompt_ref or not isinstance(prompt_ref, str):
         return prompt_ref
-    if any(prompt_ref.startswith(prefix) for prefix in ["prompt:", "file:", "yaml:"]):
-        return get_prompt_manager().resolve_prompt(prompt_ref)
-    return prompt_ref
+    return (
+        get_prompt_manager().resolve_prompt(prompt_ref)
+        if is_prompt_reference(prompt_ref)
+        else prompt_ref
+    )
 
 
 def format_prompt(prompt_ref_or_text: str, values: Dict[str, Any]) -> str:
@@ -404,27 +334,13 @@ def get_formatted_prompt(
     logger: logging.Logger,
     context_name: str = "Agent",
 ) -> str:
-    """
-    Get formatted prompt with fallback options.
-
-    Tries primary_prompt, then template_file, then default_template.
-    """
-    prompt_manager = get_prompt_manager()
-    logger.debug(f"[{context_name}] Getting formatted prompt")
-
-    for prompt_option, desc in [
-        (primary_prompt, "primary prompt"),
-        (template_file, "file template"),
-        (default_template, "default template"),
-    ]:
-        if not prompt_option:
-            continue
-        try:
-            resolved_text = resolve_prompt(prompt_option)
-            logger.debug(f"[{context_name}] Using {desc}")
-            return prompt_manager.format_prompt(resolved_text, values)
-        except Exception as e:
-            logger.warning(f"[{context_name}] Failed to use {desc}: {str(e)}")
-
-    logger.warning(f"[{context_name}] All prompt formatting methods failed")
-    return f"Error: Unable to format prompt properly.\nValues: {values}"
+    """Get formatted prompt via fallback chain, raising PromptResolutionError if all fail."""
+    return execute_formatted_prompt_fallback(
+        get_prompt_manager(),
+        primary_prompt,
+        template_file,
+        default_template,
+        values,
+        logger,
+        context_name,
+    )

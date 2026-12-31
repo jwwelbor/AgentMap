@@ -148,3 +148,19 @@ class FunctionResolutionException(AgentMapException):
 
 class CacheNotFoundError(AgentMapException):
     """Exception raised when the availability cache file doesn't exist."""
+
+
+class PromptResolutionError(AgentMapException):
+    """Base exception raised when prompt resolution, rendering, or versioning fails."""
+
+
+class PromptNotFoundError(PromptResolutionError):
+    """Exception raised when a prompt reference, file, key, or version is missing."""
+
+
+class PromptFormatError(PromptResolutionError):
+    """Exception raised when a prompt reference or template is malformed or unsafe."""
+
+
+class PromptVersionError(PromptResolutionError):
+    """Exception raised when prompt version selection is ambiguous or invalid."""
