@@ -2,24 +2,20 @@
 Template rendering, versioning, and transitive digest helpers for PromptManagerService.
 """
 
-import hashlib
 import re
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from jinja2 import (
-    DictLoader,
-    FileSystemLoader,
     StrictUndefined,
     TemplateError,
     TemplateNotFound,
-    TemplateRuntimeError,
-    UndefinedError,
     meta,
 )
-from jinja2.sandbox import SandboxedEnvironment, SecurityError
+from jinja2.sandbox import SandboxedEnvironment
 
+from agentmap.exceptions.base_exceptions import PathTraversalError
 from agentmap.exceptions.service_exceptions import (
     PromptFormatError,
     PromptNotFoundError,
@@ -187,36 +183,51 @@ def _scan_versioned_siblings(
     return versioned
 
 
-def create_jinja_env(prompts_dir: Path) -> SandboxedEnvironment:
-    """Create the sandboxed Jinja2 environment rooted at prompts_dir."""
-    return SandboxedEnvironment(
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-        loader=FileSystemLoader(str(prompts_dir)),
-        autoescape=False,
-    )
+def _resolve_canonical_dep_key(
+    env: SandboxedEnvironment, ref_name: str, current_name: str
+) -> Optional[str]:
+    """Resolve canonical relative key without reading file content when supported."""
+    resolver = getattr(env.loader, "resolve_canonical_key", None)
+    if resolver is None:
+        return None
+    try:
+        key: str = resolver(ref_name)
+        return key
+    except TemplateNotFound as exc:
+        raise PromptNotFoundError(
+            f"Referenced Jinja2 template '{ref_name}' not found "
+            f"(from '{current_name}')"
+        ) from exc
 
 
-def create_snapshot_jinja_env(sources: Dict[str, str]) -> SandboxedEnvironment:
-    """Create a sandboxed Jinja2 environment backed strictly by an in-memory snapshot."""
-    return SandboxedEnvironment(
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-        loader=DictLoader(sources),
-        autoescape=False,
-    )
+def _fallback_canonical_key(
+    env: SandboxedEnvironment, ref_name: str, filename: Optional[str]
+) -> str:
+    """Derive a canonical relative key from loader filename when resolver is absent."""
+    searchpath = getattr(env.loader, "searchpath", None)
+    if not filename or not searchpath:
+        return ref_name
+    try:
+        return (
+            Path(filename)
+            .resolve()
+            .relative_to(Path(searchpath[0]).resolve())
+            .as_posix()
+        )
+    except ValueError:
+        return ref_name
 
 
 def _load_template_source(
     env: SandboxedEnvironment, ref_name: str, current_name: str
-) -> str:
+) -> Tuple[str, Optional[str]]:
     """Load a referenced partial from env.loader, translating errors to prompt exceptions."""
     assert env.loader is not None
     try:
-        dep_source, _, _ = env.loader.get_source(env, ref_name)
-        return dep_source
+        dep_source, filename, _ = env.loader.get_source(env, ref_name)
+        return dep_source, filename
+    except PathTraversalError:
+        raise
     except TemplateNotFound as exc:
         raise PromptNotFoundError(
             f"Referenced Jinja2 template '{ref_name}' not found "
@@ -228,19 +239,56 @@ def _load_template_source(
         ) from exc
 
 
+def _record_dependency(
+    env: SandboxedEnvironment,
+    ref_name: str,
+    current_name: str,
+    root_source: str,
+    origin_name: Optional[str],
+    canonical_deps: Dict[str, str],
+    loader_sources: Dict[str, str],
+) -> Optional[Tuple[str, str]]:
+    """Resolve and record one partial dependency; return queue entry if newly discovered."""
+    if ref_name in loader_sources:
+        return None
+    canonical_key = _resolve_canonical_dep_key(env, ref_name, current_name)
+    if canonical_key is not None:
+        if canonical_key == origin_name:
+            loader_sources[ref_name] = root_source
+            return None
+        if canonical_key in canonical_deps:
+            loader_sources[ref_name] = canonical_deps[canonical_key]
+            return None
+    dep_source, filename = _load_template_source(env, ref_name, current_name)
+    final_key = _fallback_canonical_key(env, ref_name, filename)
+    if final_key == origin_name:
+        loader_sources[ref_name] = root_source
+        return None
+    loader_sources[ref_name] = dep_source
+    if final_key in canonical_deps:
+        return None
+    canonical_deps[final_key] = dep_source
+    return (ref_name, dep_source)
+
+
 def collect_template_dependencies(
     env: SandboxedEnvironment,
     source: str,
     *,
     prompt_ref: str,
     origin_name: Optional[str] = None,
-) -> Dict[str, str]:
-    """Collect transitively referenced Jinja2 partial sources (cycles safe, no dynamic refs)."""
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Collect canonical partial digests and exact Jinja loader sources.
+
+    Deduplication tracks canonical relative paths inside ``prompts_dir`` while
+    ``loader_sources`` preserves exact AST reference strings. Dynamic
+    include/extends expressions fail loud with ``PromptFormatError``.
+    """
     if env.loader is None:
         raise PromptFormatError(f"Jinja2 loader unavailable for '{prompt_ref}'")
 
-    visited: Set[str] = {origin_name.replace("\\", "/")} if origin_name else set()
-    deps: Dict[str, str] = {}
+    canonical_deps: Dict[str, str] = {}
+    loader_sources: Dict[str, str] = {}
     queue: deque[Tuple[str, str]] = deque([(prompt_ref, source)])
 
     while queue:
@@ -258,68 +306,16 @@ def collect_template_dependencies(
                     f"Dynamic include/extends in '{current_name}' is not supported "
                     "for deterministic transitive hashing"
                 )
-            dep_key = ref_name.replace("\\", "/")
-            if dep_key in visited:
-                continue
-            visited.add(dep_key)
-            dep_source = _load_template_source(env, ref_name, current_name)
-            deps[dep_key] = dep_source
-            queue.append((dep_key, dep_source))
+            next_entry = _record_dependency(
+                env,
+                ref_name,
+                current_name,
+                source,
+                origin_name,
+                canonical_deps,
+                loader_sources,
+            )
+            if next_entry is not None:
+                queue.append(next_entry)
 
-    return deps
-
-
-def compute_prompt_digest(
-    root_key: str, root_content: str, deps: Dict[str, str]
-) -> str:
-    """Compute a deterministic length-prefixed SHA-256 digest across root and partials."""
-    hasher = hashlib.sha256()
-    entries = [(root_key, root_content)] + sorted(deps.items())
-    for entry_name, entry_content in entries:
-        name_bytes = entry_name.encode("utf-8")
-        content_bytes = entry_content.encode("utf-8")
-        hasher.update(str(len(name_bytes)).encode("ascii"))
-        hasher.update(b":")
-        hasher.update(name_bytes)
-        hasher.update(b"\n")
-        hasher.update(str(len(content_bytes)).encode("ascii"))
-        hasher.update(b":")
-        hasher.update(content_bytes)
-        hasher.update(b"\n")
-    return hasher.hexdigest()
-
-
-def render_jinja_template(
-    *,
-    root_name: str,
-    source: str,
-    deps: Dict[str, str],
-    values: Dict[str, Any],
-    prompt_ref: str,
-) -> str:
-    """Render a Jinja2 template from an exact in-memory snapshot with fail-loud errors."""
-    snapshot = dict(deps)
-    snapshot[root_name] = source
-    env = create_snapshot_jinja_env(snapshot)
-    try:
-        return env.get_template(root_name).render(**values)
-    except TemplateNotFound as exc:
-        raise PromptNotFoundError(
-            f"Template not found while rendering '{prompt_ref}': {exc}"
-        ) from exc
-    except SecurityError as exc:
-        raise PromptFormatError(
-            f"Sandbox security violation rendering '{prompt_ref}': {exc}"
-        ) from exc
-    except UndefinedError as exc:
-        raise PromptFormatError(
-            f"Undefined variable rendering '{prompt_ref}': {exc}"
-        ) from exc
-    except (RecursionError, TemplateRuntimeError, TemplateError) as exc:
-        raise PromptFormatError(
-            f"Error rendering Jinja2 template '{prompt_ref}': {exc}"
-        ) from exc
-    except (OSError, UnicodeDecodeError) as exc:
-        raise PromptFormatError(
-            f"Error reading Jinja2 template '{prompt_ref}': {exc}"
-        ) from exc
+    return canonical_deps, loader_sources

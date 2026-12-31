@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import yaml
 
+import agentmap.services.prompt_manager_service as pms_mod
 from agentmap.agents.builtins.llm.llm_agent import LLMAgent
 from agentmap.agents.builtins.summary_agent import SummaryAgent
 from agentmap.exceptions import (
@@ -29,6 +30,7 @@ class TestPromptManagerFailLoudAndJ2(unittest.TestCase):
     """Tests for fail-loud resolution, sandboxed Jinja2 rendering, and security guards."""
 
     def setUp(self):
+        self.addCleanup(setattr, pms_mod, "_prompt_manager", pms_mod._prompt_manager)
         self.temp_dir = Path(tempfile.mkdtemp())
         self.prompts_dir = self.temp_dir / "prompts"
         self.prompts_dir.mkdir(parents=True)

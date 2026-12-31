@@ -1,20 +1,26 @@
 """Filesystem, path-traversal, embedded-resource, and YAML/file I/O helpers for prompts."""
 
+import errno
 import importlib.resources
 import importlib.util
 import logging
 import os
+import stat
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import IO, Any, Callable, Dict, Optional, Tuple, Union
 
 import yaml
+from jinja2 import Environment, FileSystemLoader, TemplateNotFound
+from jinja2.loaders import split_template_path
+from jinja2.sandbox import SandboxedEnvironment
 
 from agentmap.exceptions.base_exceptions import PathTraversalError
 from agentmap.exceptions.service_exceptions import (
     PromptFormatError,
     PromptNotFoundError,
 )
+from agentmap.services.prompt_resolution_helpers import build_sandbox_env
 from agentmap.services.prompt_template_utils import (
     is_jinja_file,
     normalize_version,
@@ -93,8 +99,8 @@ def find_resource_with_version(
     local_path = resolve_local_path(prompts_dir, resource_path)
     resolved, ver = resolve_versioned_path(local_path, requested_version=version)
     if resolved is not None:
-        ensure_within_dir(prompts_dir, resolved, resource_path)
-        return resolved, ver
+        confined = ensure_within_dir(prompts_dir, resolved, resource_path)
+        return confined, ver
 
     embedded = try_embedded(resource_path)
     if embedded is not None and version is not None:
@@ -185,3 +191,76 @@ def load_registry_data(
             f"Could not load system registry (this is normal if not provided): {exc}"
         )
     return {}
+
+
+def _verify_fd_within_dir(fd: int, root_dir: Path, resource_path: str) -> None:
+    """Ensure an open file descriptor refers to a regular file inside root_dir."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise PathTraversalError(
+            f"Prompt resource is not a regular file: '{resource_path}'"
+        )
+    proc_fd = Path(f"/proc/self/fd/{fd}")
+    if proc_fd.exists() and not proc_fd.resolve().is_relative_to(root_dir):
+        raise PathTraversalError(
+            f"Path traversal not allowed for prompt resource: '{resource_path}'"
+        )
+
+
+def _open_confined_text(
+    resolved: Path, root_dir: Path, resource_path: str, encoding: str
+) -> IO[str]:
+    """Open a resolved regular file without following post-resolve symlink swaps."""
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        return open(resolved, "r", encoding=encoding)
+    try:
+        fd = os.open(resolved, os.O_RDONLY | nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PathTraversalError(
+                f"Symlink swap blocked for prompt resource: '{resource_path}'"
+            ) from exc
+        raise
+    try:
+        _verify_fd_within_dir(fd, root_dir, resource_path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "r", encoding=encoding)
+
+
+class ConfinedFileSystemLoader(FileSystemLoader):
+    """FileSystemLoader confined to its root directory against symlink escapes."""
+
+    def _resolve_confined_path(self, template: str) -> Tuple[Path, Path]:
+        if "\x00" in template:
+            raise TemplateNotFound(template)
+        pieces = split_template_path(template)
+        if not pieces:
+            raise TemplateNotFound(template)
+        for base in self.searchpath:
+            root_dir = Path(base).resolve()
+            candidate = root_dir.joinpath(*pieces)
+            resolved = ensure_within_dir(root_dir, candidate, template)
+            if resolved.is_file():
+                return resolved, root_dir
+        raise TemplateNotFound(template)
+
+    def resolve_canonical_key(self, template: str) -> str:
+        """Return canonical POSIX relative path inside searchpath after confinement check."""
+        resolved, root_dir = self._resolve_confined_path(template)
+        return resolved.relative_to(root_dir).as_posix()
+
+    def get_source(
+        self, environment: Environment, template: str
+    ) -> Tuple[str, str, Callable[[], bool]]:
+        """Load source strictly from within searchpath using no-follow file opens."""
+        resolved, root_dir = self._resolve_confined_path(template)
+        with _open_confined_text(resolved, root_dir, template, self.encoding) as f:
+            contents = f.read()
+        return contents, str(resolved), lambda: False
+
+
+def create_jinja_env(prompts_dir: Path) -> SandboxedEnvironment:
+    """Create the sandboxed Jinja2 environment rooted at prompts_dir."""
+    return build_sandbox_env(ConfinedFileSystemLoader(str(prompts_dir)))

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+import agentmap.services.prompt_manager_service as pms_mod
 from agentmap.di import initialize_di
 from agentmap.exceptions import (
     PromptFormatError,
@@ -22,6 +23,8 @@ class TestPromptManagerDIIntegration(unittest.TestCase):
     """End-to-end tests using the real DI container and real template files."""
 
     def setUp(self):
+        previous_manager = pms_mod._prompt_manager
+        self.addCleanup(setattr, pms_mod, "_prompt_manager", previous_manager)
         self.temp_dir = Path(tempfile.mkdtemp())
         self.prompts_dir = self.temp_dir / "prompts"
         self.prompts_dir.mkdir(parents=True)

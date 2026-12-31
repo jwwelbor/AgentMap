@@ -32,6 +32,7 @@ from agentmap.services.prompt_resolution_helpers import (
 )
 from agentmap.services.prompt_resource_loader import (
     coerce_scalar_prompt,
+    create_jinja_env,
     find_resource_with_version,
     load_registry_data,
     read_prompt_file_text,
@@ -40,7 +41,6 @@ from agentmap.services.prompt_resource_loader import (
 )
 from agentmap.services.prompt_template_utils import (
     collect_template_dependencies,
-    create_jinja_env,
     extract_version_for_target,
     normalize_version,
 )
@@ -120,6 +120,7 @@ class PromptManagerService:
         if not prompt_ref or not isinstance(prompt_ref, str):
             return prompt_ref
         if not is_prompt_reference(prompt_ref):
+            reject_version_pin(version, "inline prompt text")
             return prompt_ref
         norm_ver = normalize_version(version) if version is not None else None
         cache_key = (prompt_ref, norm_ver)
@@ -186,7 +187,7 @@ class PromptManagerService:
         *,
         version: _VersionArg = None,
         template_format: Optional[str] = None,
-    ) -> Tuple[PromptInfo, str, Dict[str, str]]:
+    ) -> Tuple[PromptInfo, Dict[str, str]]:
         if not prompt_ref or not isinstance(prompt_ref, str):
             raise PromptFormatError("Prompt reference must be a non-empty string")
         parsed = parse_prompt_ref(prompt_ref)
@@ -226,14 +227,14 @@ class PromptManagerService:
         template_format: Optional[str] = None,
     ) -> PromptInfo:
         """Resolve prompt with version/digest metadata and optionally render values."""
-        info, root_key, deps = self._resolve_prompt_snapshot(
+        info, loader_sources = self._resolve_prompt_snapshot(
             prompt_ref, version=version, template_format=template_format
         )
         if values is None:
             return info
         return dataclasses.replace(
             info,
-            content=render_with_snapshot(info, root_key, deps, values, self.logger),
+            content=render_with_snapshot(info, loader_sources, values, self.logger),
         )
 
     def format_prompt(
@@ -247,6 +248,8 @@ class PromptManagerService:
         """Resolve and format a prompt using sandboxed Jinja2 or legacy {var}."""
         parsed = parse_prompt_ref(prompt_ref_or_text)
         eff_format = resolve_template_format(parsed, template_format)
+        if parsed.kind == "inline" and prompt_ref_or_text:
+            reject_version_pin(version, "inline prompt text")
         if eff_format == "jinja2":
             if parsed.kind == "inline":
                 return render_inline_jinja(
@@ -255,10 +258,10 @@ class PromptManagerService:
                     values,
                     collect_template_dependencies,
                 )
-            info, root_key, deps = self._resolve_prompt_snapshot(
+            info, loader_sources = self._resolve_prompt_snapshot(
                 prompt_ref_or_text, version=version, template_format="jinja2"
             )
-            return render_with_snapshot(info, root_key, deps, values, self.logger)
+            return render_with_snapshot(info, loader_sources, values, self.logger)
         prompt_text = (
             self.resolve_prompt(prompt_ref_or_text, version=version)
             if parsed.kind != "inline"

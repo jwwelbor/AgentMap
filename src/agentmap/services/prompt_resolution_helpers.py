@@ -1,21 +1,112 @@
 """Reference parsing, snapshot assembly, and formatting helpers for PromptManagerService."""
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Literal, Optional, Tuple, Union
 
+from jinja2 import (
+    BaseLoader,
+    DictLoader,
+    StrictUndefined,
+    TemplateError,
+    TemplateNotFound,
+    TemplateRuntimeError,
+    UndefinedError,
+)
+from jinja2.sandbox import SandboxedEnvironment, SecurityError
+
 from agentmap.exceptions.service_exceptions import (
     PromptFormatError,
+    PromptNotFoundError,
     PromptResolutionError,
 )
 from agentmap.models.prompt_models import PromptInfo
 from agentmap.services.prompt_template_utils import (
-    compute_prompt_digest,
     is_jinja_file,
     is_jinja_yaml_file,
-    render_jinja_template,
 )
+
+_ROOT_TEMPLATE_KEY = "\x00__root__"
+
+
+def build_sandbox_env(loader: BaseLoader) -> SandboxedEnvironment:
+    """Create a sandboxed Jinja2 environment with strict undefined handling."""
+    return SandboxedEnvironment(
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+        loader=loader,
+        autoescape=False,
+    )
+
+
+def create_snapshot_jinja_env(sources: Dict[str, str]) -> SandboxedEnvironment:
+    """Create a sandboxed Jinja2 environment backed strictly by an in-memory snapshot."""
+    return build_sandbox_env(DictLoader(sources))
+
+
+def compute_prompt_digest(
+    root_key: str, root_content: str, deps: Dict[str, str]
+) -> str:
+    """Compute a deterministic length-prefixed SHA-256 digest across root and partials."""
+    hasher = hashlib.sha256()
+    entries = [(root_key, root_content)] + sorted(deps.items())
+    for entry_name, entry_content in entries:
+        name_bytes = entry_name.encode("utf-8")
+        content_bytes = entry_content.encode("utf-8")
+        hasher.update(str(len(name_bytes)).encode("ascii"))
+        hasher.update(b":")
+        hasher.update(name_bytes)
+        hasher.update(b"\n")
+        hasher.update(str(len(content_bytes)).encode("ascii"))
+        hasher.update(b":")
+        hasher.update(content_bytes)
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def render_jinja_template(
+    *,
+    source: str,
+    deps: Dict[str, str],
+    values: Dict[str, Any],
+    prompt_ref: str,
+) -> str:
+    """Render a Jinja2 template from an exact in-memory snapshot with fail-loud errors."""
+    snapshot = dict(deps)
+    snapshot[_ROOT_TEMPLATE_KEY] = source
+    env = create_snapshot_jinja_env(snapshot)
+    try:
+        return env.get_template(_ROOT_TEMPLATE_KEY).render(**values)
+    except TemplateNotFound as exc:
+        raise PromptNotFoundError(
+            f"Template not found while rendering '{prompt_ref}': {exc}"
+        ) from exc
+    except SecurityError as exc:
+        raise PromptFormatError(
+            f"Sandbox security violation rendering '{prompt_ref}': {exc}"
+        ) from exc
+    except UndefinedError as exc:
+        raise PromptFormatError(
+            f"Undefined variable rendering '{prompt_ref}': {exc}"
+        ) from exc
+    except (
+        ArithmeticError,
+        TypeError,
+        RecursionError,
+        TemplateRuntimeError,
+        TemplateError,
+    ) as exc:
+        raise PromptFormatError(
+            f"Error rendering Jinja2 template '{prompt_ref}': {exc}"
+        ) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PromptFormatError(
+            f"Error reading Jinja2 template '{prompt_ref}': {exc}"
+        ) from exc
+
 
 KNOWN_PREFIXES = ("prompt:", "file:", "yaml:")
 PromptKind = Literal["prompt", "file", "yaml", "inline"]
@@ -138,22 +229,29 @@ def build_prompt_snapshot(
     root_key: str,
     prompts_dir: Path,
     get_jinja_env: Callable[[], Any],
-    collect_deps: Callable[..., Dict[str, str]],
-) -> Tuple[PromptInfo, str, Dict[str, str]]:
-    """Build PromptInfo with transitive SHA-256 digest and captured dependency map."""
-    deps: Dict[str, str] = {}
+    collect_deps: Callable[..., Tuple[Dict[str, str], Dict[str, str]]],
+) -> Tuple[PromptInfo, Dict[str, str]]:
+    """Build PromptInfo with transitive SHA-256 digest and exact loader source map."""
+    canonical_deps: Dict[str, str] = {}
+    loader_sources: Dict[str, str] = {}
     if eff_format == "jinja2":
         origin = (
             relative_template_name(prompts_dir, src) if parsed.kind == "file" else None
         )
-        deps = collect_deps(
+        canonical_deps, loader_sources = collect_deps(
             get_jinja_env(), content, prompt_ref=prompt_ref, origin_name=origin
         )
-    digest = compute_prompt_digest(root_key, content, deps)
+    digest = compute_prompt_digest(root_key, content, canonical_deps)
     info = PromptInfo(
-        prompt_ref, content, src, ver, digest, eff_format, tuple(sorted(deps))
+        prompt_ref,
+        content,
+        src,
+        ver,
+        digest,
+        eff_format,
+        tuple(sorted(canonical_deps)),
     )
-    return info, root_key, deps
+    return info, loader_sources
 
 
 def format_legacy_template(
@@ -182,17 +280,15 @@ def format_legacy_template(
 
 def render_with_snapshot(
     info: PromptInfo,
-    root_key: str,
-    deps: Dict[str, str],
+    loader_sources: Dict[str, str],
     values: Dict[str, Any],
     logger: logging.Logger,
 ) -> str:
     """Render PromptInfo from its exact snapshot (Jinja2) or legacy {var} formatting."""
     if info.template_format == "jinja2":
         return render_jinja_template(
-            root_name=root_key,
             source=info.content,
-            deps=deps,
+            deps=loader_sources,
             values=values,
             prompt_ref=info.prompt_ref,
         )
@@ -203,14 +299,13 @@ def render_inline_jinja(
     jinja_env: Any,
     text: str,
     values: Dict[str, Any],
-    collect_deps: Callable[..., Dict[str, str]],
+    collect_deps: Callable[..., Tuple[Dict[str, str], Dict[str, str]]],
 ) -> str:
     """Collect dependencies and render an inline Jinja2 prompt snapshot."""
-    deps = collect_deps(jinja_env, text, prompt_ref="<inline>")
+    _, loader_sources = collect_deps(jinja_env, text, prompt_ref="<inline>")
     return render_jinja_template(
-        root_name="<inline>",
         source=text,
-        deps=deps,
+        deps=loader_sources,
         values=values,
         prompt_ref="<inline>",
     )

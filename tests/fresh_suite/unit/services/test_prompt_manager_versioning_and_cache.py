@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import yaml
 
+import agentmap.services.prompt_manager_service as pms_mod
 from agentmap.exceptions import (
     PromptNotFoundError,
     PromptVersionError,
@@ -22,6 +23,7 @@ class TestPromptManagerVersioningAndCache(unittest.TestCase):
     """Tests for .v<N> resolution, digest/render snapshot parity, and cache keys."""
 
     def setUp(self):
+        self.addCleanup(setattr, pms_mod, "_prompt_manager", pms_mod._prompt_manager)
         self.temp_dir = Path(tempfile.mkdtemp())
         self.prompts_dir = self.temp_dir / "prompts"
         self.prompts_dir.mkdir(parents=True)
@@ -188,17 +190,16 @@ class TestPromptManagerVersioningAndCache(unittest.TestCase):
         part.write_text("OLD", encoding="utf-8")
         root = self.prompts_dir / "snap.md.j2"
         root.write_text("{% include 'partials/p.j2' %}", encoding="utf-8")
+        baseline = self.service.resolve_prompt_info("file:snap.md.j2").digest
 
         def mutate_after_collect(env, source, *, prompt_ref, origin_name=None):
-            deps = original_collect(
+            result = original_collect(
                 env, source, prompt_ref=prompt_ref, origin_name=origin_name
             )
             # Simulate concurrent modification on disk after hashing snapshot.
             part.write_text("NEW", encoding="utf-8")
             root.write_text("NEW-ROOT", encoding="utf-8")
-            return deps
-
-        from agentmap.services import prompt_manager_service as pms_mod
+            return result
 
         original_collect = pms_mod.collect_template_dependencies
         with patch.object(
@@ -206,6 +207,9 @@ class TestPromptManagerVersioningAndCache(unittest.TestCase):
         ):
             info = self.service.get_prompt("file:snap.md.j2", {})
         self.assertEqual(info.content, "OLD")
+        self.assertEqual(info.digest, baseline)
+        new_digest = self.service.resolve_prompt_info("file:snap.md.j2").digest
+        self.assertNotEqual(new_digest, baseline)
 
     def test_txt_with_template_format_jinja2_has_whitespace_parity(self):
         txt = self.prompts_dir / "padded.txt"
